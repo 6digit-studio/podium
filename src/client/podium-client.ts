@@ -3,7 +3,8 @@
 // cue sessions and subscribe to the live event stream. Returns the same domain
 // types the server speaks, so there's no second vocabulary.
 
-import type { ContractEvent, Session } from "../contract/types.ts";
+import type { ContractEvent } from "../contract/types.ts";
+import type { SessionRecord, SourceEvent } from "../source/types.ts";
 import type { ConversationRef, ConversationTree, TranscriptMessage } from "../transcript/types.ts";
 
 export interface PodiumClientOptions {
@@ -33,8 +34,12 @@ export interface TranscriptResult {
   messages: TranscriptMessage[];
 }
 
+/** WS events: source events (session snapshots, tool calls) plus, if a chrome is
+ *  attached, its presence/notification/liveness events. */
+export type PodiumEvent = SourceEvent | ContractEvent;
+
 export interface SubscribeHandlers {
-  onEvent: (event: ContractEvent) => void;
+  onEvent: (event: PodiumEvent) => void;
   onOpen?: () => void;
   onError?: (error: Error) => void;
 }
@@ -64,13 +69,13 @@ export class PodiumClient {
     this.webSocketImpl = options.webSocketImpl ?? globalThis.WebSocket;
   }
 
-  async listSessions(): Promise<Session[]> {
-    const body = await this.getJSON<{ sessions: Session[] }>("/sessions");
+  async listSessions(): Promise<SessionRecord[]> {
+    const body = await this.getJSON<{ sessions: SessionRecord[] }>("/sessions");
     return body.sessions;
   }
 
-  async getSession(surfaceID: string): Promise<Session> {
-    const body = await this.getJSON<{ session: Session }>(`/sessions/${encodeURIComponent(surfaceID)}`);
+  async getSession(sessionId: string): Promise<SessionRecord> {
+    const body = await this.getJSON<{ session: SessionRecord }>(`/sessions/${encodeURIComponent(sessionId)}`);
     return body.session;
   }
 
@@ -112,7 +117,7 @@ export class PodiumClient {
       ws.addEventListener("open", () => handlers.onOpen?.());
       ws.addEventListener("message", (event) => {
         try {
-          handlers.onEvent(JSON.parse(String((event as MessageEvent).data)) as ContractEvent);
+          handlers.onEvent(JSON.parse(String((event as MessageEvent).data)) as PodiumEvent);
         } catch (cause) {
           handlers.onError?.(new Error(`malformed event: ${(cause as Error).message}`));
         }

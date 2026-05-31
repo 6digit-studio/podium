@@ -6,25 +6,35 @@ exact wire protocol Podium talks to). This file is the **start-here orientation.
 
 ## Where we are
 
-- **First slice built and pushed** (`6digit-studio/podium`, private). Bun + TS.
-  `bun test` → all green; `bun run typecheck` clean. Layers:
-  - `src/contract/` — `ChromeContract` + `MockChromeContract` + real
-    `UnixSocketChromeContract` (node:net); string-row wire parsing.
-  - `src/transcript/` — parse + tail Claude JSONL; **sub-agent conversation tree**
-    (root + children, parentage from `<root>/subagents/agent-*.jsonl`).
-  - `src/api/` — `Bun.serve` HTTP+WS (`PodiumServer`): `GET /sessions`,
-    `/sessions/:id[/conversations]`, `/sessions/:id/transcript`, `POST …/input`,
-    `WS /events`. 127.0.0.1 + bearer token + audited input.
+- **Built and pushed** (`6digit-studio/podium`, private). Bun + TS. `bun test` →
+  all green; `bun run typecheck` clean. **`bun start` serves your REAL
+  ~/.claude/projects sessions** over HTTP/WS, read-only. Layers:
+  - `src/source/` — **`JournalSessionSource`**: the read model. Reads
+    ~/.claude/projects directly (48h backfill + tail), aggregates `SessionRecord`
+    (status/working, last prompt/text, tool counts, pending tool, title,
+    transcriptPath) + live `ToolEvent`s. Ported from Cordial's JournalWatcher.
+    This is where the session list comes from — no chrome required.
+  - `src/api/` — `PodiumServer` (`Bun.serve` HTTP+WS): `GET /sessions`,
+    `/sessions/:id[/conversations]`, `/sessions/:id/transcript?tail&conversation`,
+    `POST …/input`, `WS /events` (snapshot-on-connect + deltas). 127.0.0.1 +
+    bearer token. **Reads from a `SessionSource`; cueing needs a chrome.**
   - `src/client/` — `PodiumClient`, the orchestrator-facing consumer (what Cordial
-    imports). Public library surface is `src/mod.ts`.
-  - `src/index.ts` — runnable server. `PODIUM_MOCK=1 bun start` serves a mock.
-- **Layer 1 (supacode) still does not exist.** The `sessions` query and `sendInput`
-  command are *proposed* (see the contract doc). Everything runs against the mock;
-  swap `UnixSocketChromeContract` in once supacode lands them. Real **liveness** over
-  WS also needs supacode's push channel — until then the socket client only polls
-  presence deltas (liveness is mock-only).
-- Next natural slices: the stalled-session signal (`busy && quiet > T`), a thin
-  orchestrator behavior on top of `PodiumClient`, then integrate with Cordial.
+    imports). `src/mod.ts` is the public barrel.
+  - `src/contract/` — `ChromeContract` (+ Mock + real `UnixSocketChromeContract`).
+    Now used ONLY for cueing (`sendInput`) via the sessionId↔surfaceID binding.
+  - `src/transcript/` — parse + tail Claude JSONL; **sub-agent conversation tree**.
+- **Cueing is `501` until a chrome attaches.** Podium is read-only today (exactly
+  Cordial's current behavior). `POST /sessions/:id/input` returns 501 with no
+  chrome; attach one (`PODIUM_MOCK=1`, or supacode's Layer 1 later) and it cues via
+  the binding. Layer 1 (the supacode `sessions` query / `sendInput` / surface
+  binding / liveness push) still does not exist — see the contract doc.
+- **Next slice: thin Cordial.** In `~/src/6digit-cordial`: delete its
+  `JournalWatcher` (`src/bun/journal.ts`) + the RPC session-brokering, and have the
+  webview connect directly to Podium over WS (snapshot + deltas) via `PodiumClient`.
+  Cordial's Bun/Electrobun layer shrinks to: launch/locate Podium + hand the webview
+  `{url, token}`. CORS: either Podium sends localhost CORS headers, or set
+  `chromiumFlags: { "disable-web-security": true }` in electrobun.config.ts (WS is
+  token-gated so the hot path needs neither).
 
 ## What Podium is (one line)
 

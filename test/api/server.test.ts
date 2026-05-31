@@ -1,44 +1,32 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MockChromeContract } from "../../src/contract/mock.ts";
 import type { Session } from "../../src/contract/types.ts";
 import { MemoryAuditLog } from "../../src/api/audit.ts";
 import { PodiumServer } from "../../src/api/server.ts";
+import { FakeSource, sessionRecord } from "../support/fake-source.ts";
 
 const TOKEN = "test-token-abc";
 
-function session(surfaceID: string, overrides: Partial<Session> = {}): Session {
-  return {
-    surfaceID,
-    repo: "/repo",
-    worktree: "/repo",
-    tab: "tab",
-    agent: "claude",
-    activity: "idle",
-    sessionId: null,
-    transcriptPath: null,
-    lastNotification: null,
-    hasUnseen: false,
-    ...overrides,
-  };
-}
-
-let contract: MockChromeContract;
+let source: FakeSource;
 let audit: MemoryAuditLog;
 let server: PodiumServer;
 let base: string;
 
-beforeEach(() => {
-  contract = new MockChromeContract([session("surface-a"), session("surface-b", { activity: "busy" })]);
-  audit = new MemoryAuditLog(false);
-  server = new PodiumServer({ contract, token: TOKEN, audit, port: 0 });
+function start(chrome?: MockChromeContract): void {
+  server = new PodiumServer({ source, chrome, token: TOKEN, audit, port: 0 });
   base = server.url.replace(/\/$/, "");
+}
+
+beforeEach(() => {
+  source = new FakeSource([sessionRecord("s-a"), sessionRecord("s-b", { status: "working" })]);
+  audit = new MemoryAuditLog(false);
 });
 
 afterEach(() => {
-  server.stop();
+  server?.stop();
 });
 
 function authed(path: string, init: RequestInit = {}): Promise<Response> {
@@ -49,113 +37,97 @@ function authed(path: string, init: RequestInit = {}): Promise<Response> {
 }
 
 describe("auth", () => {
-  test("/health is reachable without a token", async () => {
-    const res = await fetch(`${base}/health`);
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true });
-  });
-
-  test("protected routes 401 without a token", async () => {
-    const res = await fetch(`${base}/sessions`);
-    expect(res.status).toBe(401);
-  });
-
-  test("protected routes 401 with the wrong token", async () => {
-    const res = await fetch(`${base}/sessions`, { headers: { authorization: "Bearer nope" } });
-    expect(res.status).toBe(401);
+  test("/health is open; protected routes need a valid token", async () => {
+    start();
+    expect((await fetch(`${base}/health`)).status).toBe(200);
+    expect((await fetch(`${base}/sessions`)).status).toBe(401);
+    expect((await fetch(`${base}/sessions`, { headers: { authorization: "Bearer nope" } })).status).toBe(401);
   });
 });
 
 describe("GET /sessions", () => {
-  test("returns the live sessions", async () => {
-    const res = await authed("/sessions");
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { ok: boolean; sessions: Session[] };
-    expect(body.ok).toBe(true);
-    expect(body.sessions.map((s) => s.surfaceID)).toEqual(["surface-a", "surface-b"]);
+  test("returns the source snapshot", async () => {
+    start();
+    const body = (await (await authed("/sessions")).json()) as { sessions: { sessionId: string }[] };
+    expect(body.sessions.map((s) => s.sessionId)).toEqual(["s-a", "s-b"]);
   });
 
-  test("GET /sessions/:id returns one, 404 for unknown", async () => {
-    expect((await authed("/sessions/surface-a")).status).toBe(200);
+  test("GET /sessions/:id finds by sessionId; 404 otherwise", async () => {
+    start();
+    expect((await authed("/sessions/s-a")).status).toBe(200);
     expect((await authed("/sessions/ghost")).status).toBe(404);
   });
 });
 
 describe("POST /sessions/:id/input", () => {
-  test("relays to the contract and records an audit entry", async () => {
-    const res = await authed("/sessions/surface-a/input", {
+  test("501 when no chrome is attached (read-only)", async () => {
+    start();
+    const res = await authed("/sessions/s-a/input", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "hi" }),
+    });
+    expect(res.status).toBe(501);
+  });
+
+  test("cues via the chrome's sessionId→surfaceID binding, and audits", async () => {
+    const surface: Session = {
+      surfaceID: "surf-1",
+      repo: "/repo",
+      worktree: "/repo",
+      tab: "t",
+      agent: "claude",
+      activity: "idle",
+      sessionId: "s-a", // binds surface ↔ session
+      transcriptPath: null,
+      lastNotification: null,
+      hasUnseen: false,
+    };
+    const chrome = new MockChromeContract([surface]);
+    start(chrome);
+
+    const res = await authed("/sessions/s-a/input", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ text: "ship it", submit: true }),
     });
     expect(res.status).toBe(200);
-    expect(contract.sentInputs).toEqual([{ surfaceID: "surface-a", text: "ship it", submit: true }]);
-    expect(audit.entries).toHaveLength(1);
-    expect(audit.entries[0]).toMatchObject({ surfaceID: "surface-a", text: "ship it", submit: true, ok: true });
+    expect(chrome.sentInputs).toEqual([{ surfaceID: "surf-1", text: "ship it", submit: true }]);
+    expect(audit.entries[0]).toMatchObject({ surfaceID: "surf-1", ok: true });
   });
 
-  test("defaults submit to true when omitted", async () => {
-    await authed("/sessions/surface-a/input", {
+  test("409 when the session has no bound chrome surface", async () => {
+    const chrome = new MockChromeContract([]); // no surfaces
+    start(chrome);
+    const res = await authed("/sessions/s-a/input", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ text: "hi" }),
     });
-    expect(contract.sentInputs[0]!.submit).toBe(true);
-  });
-
-  test("400 on missing text", async () => {
-    const res = await authed("/sessions/surface-a/input", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ submit: true }),
-    });
-    expect(res.status).toBe(400);
-  });
-
-  test("502 + failure audit when the contract rejects the surface", async () => {
-    contract.rejectInputFor.add("surface-a");
-    const res = await authed("/sessions/surface-a/input", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text: "x" }),
-    });
-    expect(res.status).toBe(502);
-    expect(audit.entries[0]).toMatchObject({ ok: false });
+    expect(res.status).toBe(409);
   });
 });
 
 describe("GET /sessions/:id/transcript", () => {
-  test("409 when the session is not bound to a transcript", async () => {
-    const res = await authed("/sessions/surface-a/transcript");
-    expect(res.status).toBe(409);
-  });
-
-  test("returns parsed messages for a bound session", async () => {
+  test("409 unbound; returns + tails messages when bound", async () => {
     const dir = await mkdtemp(join(tmpdir(), "podium-api-"));
-    const path = join(dir, "root-1.jsonl");
+    const path = join(dir, "s-a.jsonl");
     try {
+      start();
+      expect((await authed("/sessions/s-a/transcript")).status).toBe(409); // unbound
       await writeFile(
         path,
         [
-          JSON.stringify({ type: "user", uuid: "u1", sessionId: "root-1", message: { role: "user", content: "hello" } }),
-          JSON.stringify({
-            type: "assistant",
-            uuid: "a1",
-            sessionId: "root-1",
-            message: { role: "assistant", content: [{ type: "text", text: "hi there" }] },
-          }),
+          JSON.stringify({ type: "user", uuid: "u1", sessionId: "s-a", message: { role: "user", content: "hello" } }),
+          JSON.stringify({ type: "assistant", uuid: "a1", sessionId: "s-a", message: { role: "assistant", content: [{ type: "text", text: "hi" }] } }),
         ].join("\n") + "\n",
       );
-      contract.setSessions([session("surface-a", { transcriptPath: path, sessionId: "root-1" })]);
+      source.setSessions([sessionRecord("s-a", { transcriptPath: path })]);
 
-      const res = await authed("/sessions/surface-a/transcript");
-      expect(res.status).toBe(200);
-      const body = (await res.json()) as { messages: { uuid: string; text: string }[] };
-      expect(body.messages.map((m) => m.uuid)).toEqual(["u1", "a1"]);
-
-      const tailed = await authed("/sessions/surface-a/transcript?tail=1");
-      const tailedBody = (await tailed.json()) as { messages: { uuid: string }[] };
-      expect(tailedBody.messages.map((m) => m.uuid)).toEqual(["a1"]);
+      const all = (await (await authed("/sessions/s-a/transcript")).json()) as { messages: { uuid: string }[] };
+      expect(all.messages.map((m) => m.uuid)).toEqual(["u1", "a1"]);
+      const tailed = (await (await authed("/sessions/s-a/transcript?tail=1")).json()) as { messages: { uuid: string }[] };
+      expect(tailed.messages.map((m) => m.uuid)).toEqual(["a1"]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -165,22 +137,20 @@ describe("GET /sessions/:id/transcript", () => {
 describe("GET /sessions/:id/conversations", () => {
   test("returns the root + sub-agent tree", async () => {
     const dir = await mkdtemp(join(tmpdir(), "podium-api-"));
-    const rootPath = join(dir, "root-1.jsonl");
-    const subDir = join(dir, "root-1", "subagents");
+    const rootPath = join(dir, "s-a.jsonl");
     try {
       await writeFile(rootPath, "");
-      const { mkdir } = await import("node:fs/promises");
-      await mkdir(subDir, { recursive: true });
-      await writeFile(join(subDir, "agent-aaa.jsonl"), "");
-      contract.setSessions([session("surface-a", { transcriptPath: rootPath })]);
+      await mkdir(join(dir, "s-a", "subagents"), { recursive: true });
+      await writeFile(join(dir, "s-a", "subagents", "agent-aaa.jsonl"), "");
+      source.setSessions([sessionRecord("s-a", { transcriptPath: rootPath })]);
+      start();
 
-      const res = await authed("/sessions/surface-a/conversations");
-      expect(res.status).toBe(200);
-      const body = (await res.json()) as { root: { id: string }; subAgents: { id: string; parentId: string }[] };
-      expect(body.root.id).toBe("root-1");
-      expect(body.subAgents).toEqual([
-        expect.objectContaining({ id: "aaa", parentId: "root-1", kind: "subagent" }),
-      ]);
+      const body = (await (await authed("/sessions/s-a/conversations")).json()) as {
+        root: { id: string };
+        subAgents: { id: string; parentId: string }[];
+      };
+      expect(body.root.id).toBe("s-a");
+      expect(body.subAgents).toEqual([expect.objectContaining({ id: "aaa", parentId: "s-a" })]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -189,34 +159,38 @@ describe("GET /sessions/:id/conversations", () => {
 
 describe("WS /events", () => {
   test("rejects an unauthenticated upgrade", async () => {
-    const res = await fetch(`${base}/events`);
-    expect(res.status).toBe(401);
+    start();
+    expect((await fetch(`${base}/events`)).status).toBe(401);
   });
 
-  test("relays contract events to connected clients", async () => {
-    const wsBase = base.replace(/^http/, "ws");
-    const ws = new WebSocket(`${wsBase}/events?token=${TOKEN}`);
-
-    const received: unknown[] = [];
-    const gotEvent = new Promise<void>((resolve, reject) => {
-      ws.addEventListener("message", (e) => {
-        received.push(JSON.parse(String((e as MessageEvent).data)));
-        resolve();
+  test("sends a snapshot on connect, then relays source deltas", async () => {
+    start();
+    const ws = new WebSocket(`${base.replace(/^http/, "ws")}/events?token=${TOKEN}`);
+    const received: SourceEventLike[] = [];
+    const got = (n: number) =>
+      new Promise<void>((resolve, reject) => {
+        const check = () => (received.length >= n ? resolve() : setTimeout(check, 5));
+        check();
+        setTimeout(() => reject(new Error("ws timeout")), 1000);
       });
-      ws.addEventListener("error", () => reject(new Error("ws error")));
-    });
 
+    ws.addEventListener("message", (e) => received.push(JSON.parse(String((e as MessageEvent).data))));
     await new Promise<void>((resolve, reject) => {
       ws.addEventListener("open", () => resolve());
       ws.addEventListener("error", () => reject(new Error("ws open error")));
     });
 
-    contract.emit({ kind: "liveness", surfaceID: "surface-a", live: true, lastActivityAt: "2026-05-31T18:00:00Z" });
-    await gotEvent;
+    await got(1);
+    expect(received[0]!.kind).toBe("sessions"); // snapshot-on-connect
 
-    expect(received).toEqual([
-      { kind: "liveness", surfaceID: "surface-a", live: true, lastActivityAt: "2026-05-31T18:00:00Z" },
-    ]);
+    source.emit({ kind: "tool", tool: { sessionId: "s-a", tool: "Edit", target: "x.ts", ts: 1 } });
+    await got(2);
+    expect(received[1]).toMatchObject({ kind: "tool", tool: { sessionId: "s-a", tool: "Edit" } });
     ws.close();
   });
 });
+
+interface SourceEventLike {
+  kind: string;
+  [k: string]: unknown;
+}

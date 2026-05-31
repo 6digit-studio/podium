@@ -1,23 +1,27 @@
 // Podium's network-facing API — the Layer-2 brain. Bun.serve HTTP + WebSocket.
 //
-// Security posture (v1, not a later pass):
-//   - binds 127.0.0.1 only by default
-//   - every request (incl. the WS upgrade) requires the bearer token
-//   - POST input is privileged and fully audited
+// Reads come from a SessionSource (the disk journal source today); cueing is
+// delegated to an optional ChromeContract — the only thing that can type into a
+// live PTY. With no chrome attached, Podium is read-only (exactly Cordial's
+// behavior today); attach a chrome and cueing lights up via the sessionId↔
+// surfaceID binding the chrome provides. No chrome change is needed for reads.
+//
+// Security posture (v1): binds 127.0.0.1 only; bearer token on every request
+// (incl. the WS upgrade); POST input is privileged and fully audited.
 //
 // Routes:
 //   GET  /health                              → liveness (unauthenticated)
-//   GET  /sessions                            → live sessions (one per surface)
-//   GET  /sessions/:id                        → one session
+//   GET  /sessions                            → live sessions (from the source)
+//   GET  /sessions/:id                        → one session (by sessionId)
 //   GET  /sessions/:id/conversations          → conversation tree (root + sub-agents)
 //   GET  /sessions/:id/transcript?tail=N&conversation=ID
-//                                             → parsed transcript (root, or a sub-agent)
-//   POST /sessions/:id/input  { text, submit } → cue the surface (privileged, audited)
-//   WS   /events                              → presence / notification / liveness stream
+//   POST /sessions/:id/input  { text, submit } → cue the session (needs a chrome)
+//   WS   /events                              → snapshot on connect, then deltas
 
 import { readFile } from "node:fs/promises";
 import type { Server, ServerWebSocket } from "bun";
-import type { ChromeContract, ContractEvent, Session } from "../contract/types.ts";
+import type { ChromeContract, ContractEvent } from "../contract/types.ts";
+import type { SessionRecord, SessionSource, SourceEvent } from "../source/types.ts";
 import { parseTranscript } from "../transcript/reader.ts";
 import { discoverConversationTree } from "../transcript/conversations.ts";
 import type { ConversationRef } from "../transcript/types.ts";
@@ -25,7 +29,10 @@ import { extractToken, tokenMatches } from "./auth.ts";
 import { MemoryAuditLog, type AuditSink } from "./audit.ts";
 
 export interface PodiumServerOptions {
-  contract: ChromeContract;
+  /** Where sessions are read from (the disk journal source today). */
+  source: SessionSource;
+  /** Optional chrome — required only for cueing (POST input). */
+  chrome?: ChromeContract;
   /** The bearer token clients must present. */
   token: string;
   audit?: AuditSink;
@@ -49,19 +56,26 @@ function error(status: number, message: string): Response {
 }
 
 export class PodiumServer {
-  private readonly contract: ChromeContract;
+  private readonly source: SessionSource;
+  private readonly chrome: ChromeContract | null;
   private readonly token: string;
   private readonly audit: AuditSink;
   private readonly clients = new Set<ServerWebSocket<SocketData>>();
   private readonly server: Server<SocketData>;
-  private readonly unsubscribe: () => void;
+  private readonly unsubscribes: Array<() => void> = [];
 
   constructor(options: PodiumServerOptions) {
-    this.contract = options.contract;
+    this.source = options.source;
+    this.chrome = options.chrome ?? null;
     this.token = options.token;
     this.audit = options.audit ?? new MemoryAuditLog();
 
-    this.unsubscribe = this.contract.subscribe((event) => this.broadcast(event));
+    // Relay source events (session snapshots + tool calls) to all WS clients.
+    this.unsubscribes.push(this.source.subscribe((event) => this.broadcast(event)));
+    // If a chrome is attached, relay its presence/notification/liveness too.
+    if (this.chrome != null) {
+      this.unsubscribes.push(this.chrome.subscribe((event) => this.broadcast(event)));
+    }
 
     this.server = Bun.serve<SocketData>({
       hostname: options.hostname ?? "127.0.0.1",
@@ -70,12 +84,14 @@ export class PodiumServer {
       websocket: {
         open: (ws) => {
           this.clients.add(ws);
+          // WS-first: hand the new client the current snapshot immediately.
+          ws.send(JSON.stringify({ kind: "sessions", sessions: this.source.snapshot() } satisfies SourceEvent));
         },
         close: (ws) => {
           this.clients.delete(ws);
         },
         message: () => {
-          // Inbound WS messages are ignored for now (events are server→client only).
+          // Inbound WS messages are ignored (events are server→client only).
         },
       },
     });
@@ -86,18 +102,17 @@ export class PodiumServer {
   }
 
   get port(): number {
-    // Always defined for a listening TCP server (we never bind a unix socket here).
     return this.server.port ?? 0;
   }
 
   stop(): void {
-    this.unsubscribe();
+    for (const unsubscribe of this.unsubscribes) unsubscribe();
     for (const ws of this.clients) ws.close();
     this.clients.clear();
     this.server.stop(true);
   }
 
-  private broadcast(event: ContractEvent): void {
+  private broadcast(event: SourceEvent | ContractEvent): void {
     const payload = JSON.stringify(event);
     for (const ws of this.clients) ws.send(payload);
   }
@@ -109,7 +124,6 @@ export class PodiumServer {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    // Liveness probe is the one unauthenticated route (leaks nothing).
     if (path === "/health" && request.method === "GET") {
       return json({ ok: true });
     }
@@ -118,60 +132,45 @@ export class PodiumServer {
       return error(401, "unauthorized");
     }
 
-    // WebSocket event stream.
     if (path === "/events") {
       const upgraded = server.upgrade(request, { data: { authed: true } });
       return upgraded ? undefined : error(500, "websocket upgrade failed");
     }
 
     const segments = path.split("/").filter((s) => s !== "");
-
     if (segments[0] === "sessions") {
       return this.handleSessions(request, url, segments.slice(1));
     }
-
     return error(404, "not found");
   }
 
-  private async handleSessions(
-    request: Request,
-    url: URL,
-    rest: string[],
-  ): Promise<Response> {
-    // GET /sessions
+  private async handleSessions(request: Request, url: URL, rest: string[]): Promise<Response> {
     if (rest.length === 0) {
       if (request.method !== "GET") return error(405, "method not allowed");
-      const sessions = await this.contract.listSessions();
-      return json({ ok: true, sessions });
+      return json({ ok: true, sessions: this.source.snapshot() });
     }
 
     const id = rest[0]!;
     const sub = rest[1];
 
-    const session = await this.findSession(id);
+    const session = this.findSession(id);
     if (session == null) return error(404, `unknown session: ${id}`);
 
-    // GET /sessions/:id
     if (sub == null) {
       if (request.method !== "GET") return error(405, "method not allowed");
       return json({ ok: true, session });
     }
 
-    // GET /sessions/:id/conversations
     if (sub === "conversations" && request.method === "GET") {
-      if (session.transcriptPath == null) {
-        return error(409, "session not bound to a transcript yet");
-      }
+      if (session.transcriptPath == null) return error(409, "session not bound to a transcript yet");
       const tree = await discoverConversationTree(session.transcriptPath);
       return json({ ok: true, ...tree });
     }
 
-    // GET /sessions/:id/transcript
     if (sub === "transcript" && request.method === "GET") {
       return this.handleTranscript(session, url);
     }
 
-    // POST /sessions/:id/input
     if (sub === "input" && request.method === "POST") {
       return this.handleInput(session, request);
     }
@@ -179,23 +178,18 @@ export class PodiumServer {
     return error(404, "not found");
   }
 
-  private async handleTranscript(session: Session, url: URL): Promise<Response> {
-    if (session.transcriptPath == null) {
-      return error(409, "session not bound to a transcript yet");
-    }
+  private async handleTranscript(session: SessionRecord, url: URL): Promise<Response> {
+    if (session.transcriptPath == null) return error(409, "session not bound to a transcript yet");
 
-    // Resolve which conversation in the tree to read (root by default).
     let transcriptPath = session.transcriptPath;
     const conversationId = url.searchParams.get("conversation");
-    let conversation: ConversationRef;
     const tree = await discoverConversationTree(session.transcriptPath);
+    let conversation: ConversationRef = tree.root;
     if (conversationId != null && conversationId !== tree.root.id) {
       const child = tree.subAgents.find((c) => c.id === conversationId);
       if (child == null) return error(404, `unknown conversation: ${conversationId}`);
       conversation = child;
       transcriptPath = child.transcriptPath;
-    } else {
-      conversation = tree.root;
     }
 
     let text: string;
@@ -206,7 +200,6 @@ export class PodiumServer {
     }
 
     const document = parseTranscript(text);
-    // Default: return ALL messages. `tail=N` is opt-in truncation (most-recent N).
     const tailParam = url.searchParams.get("tail");
     let messages = document.messages;
     if (tailParam != null) {
@@ -226,7 +219,11 @@ export class PodiumServer {
     });
   }
 
-  private async handleInput(session: Session, request: Request): Promise<Response> {
+  private async handleInput(session: SessionRecord, request: Request): Promise<Response> {
+    if (this.chrome == null) {
+      return error(501, "cueing requires an attached chrome (Layer 1 not built yet); Podium is read-only");
+    }
+
     let body: unknown;
     try {
       body = await request.json();
@@ -239,20 +236,26 @@ export class PodiumServer {
     if (submit != null && typeof submit !== "boolean") return error(400, "submit must be a boolean");
     const doSubmit = submit ?? true;
 
+    // The chrome holds the binding: find the live surface for this session id.
+    const surfaces = await this.chrome.listSessions();
+    const surface = surfaces.find((s) => s.sessionId === session.sessionId);
+    if (surface == null) {
+      return error(409, `session ${session.sessionId} is not bound to a live chrome surface`);
+    }
+
     const at = new Date().toISOString();
     try {
-      await this.contract.sendInput({ surfaceID: session.surfaceID, text, submit: doSubmit });
+      await this.chrome.sendInput({ surfaceID: surface.surfaceID, text, submit: doSubmit });
     } catch (cause) {
       const message = (cause as Error).message;
-      this.audit.record({ at, surfaceID: session.surfaceID, text, submit: doSubmit, ok: false, error: message });
+      this.audit.record({ at, surfaceID: surface.surfaceID, text, submit: doSubmit, ok: false, error: message });
       return error(502, `sendInput failed: ${message}`);
     }
-    this.audit.record({ at, surfaceID: session.surfaceID, text, submit: doSubmit, ok: true });
+    this.audit.record({ at, surfaceID: surface.surfaceID, text, submit: doSubmit, ok: true });
     return json({ ok: true });
   }
 
-  private async findSession(id: string): Promise<Session | null> {
-    const sessions = await this.contract.listSessions();
-    return sessions.find((s) => s.surfaceID === id) ?? null;
+  private findSession(id: string): SessionRecord | null {
+    return this.source.snapshot().find((s) => s.sessionId === id) ?? null;
   }
 }

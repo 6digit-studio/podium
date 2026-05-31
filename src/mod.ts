@@ -6,6 +6,14 @@ export * from "./client/index.ts";
 
 // Domain types shared across the seam.
 export type {
+  SessionRecord,
+  SessionSource,
+  SessionStatus,
+  SourceEvent,
+  ToolEvent,
+} from "./source/types.ts";
+export { JournalSessionSource, type JournalSessionSourceOptions } from "./source/journal.ts";
+export type {
   Activity,
   ChromeContract,
   ContractEvent,

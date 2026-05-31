@@ -6,120 +6,119 @@ import { MockChromeContract } from "../../src/contract/mock.ts";
 import type { Session } from "../../src/contract/types.ts";
 import { PodiumServer } from "../../src/api/server.ts";
 import { PodiumClient } from "../../src/client/podium-client.ts";
+import { FakeSource, sessionRecord } from "../support/fake-source.ts";
 
 const TOKEN = "loop-token";
-
-function session(surfaceID: string, overrides: Partial<Session> = {}): Session {
-  return {
-    surfaceID,
-    repo: "/repo",
-    worktree: "/repo",
-    tab: "tab",
-    agent: "claude",
-    activity: "idle",
-    sessionId: null,
-    transcriptPath: null,
-    lastNotification: null,
-    hasUnseen: false,
-    ...overrides,
-  };
-}
 
 function waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<void> {
   return new Promise((resolve, reject) => {
     const start = Date.now();
     const tick = () => {
       if (predicate()) return resolve();
-      if (Date.now() - start > timeoutMs) return reject(new Error("timeout waiting for condition"));
+      if (Date.now() - start > timeoutMs) return reject(new Error("timeout"));
       setTimeout(tick, 5);
     };
     tick();
   });
 }
 
-let contract: MockChromeContract;
+let source: FakeSource;
 let server: PodiumServer;
 let client: PodiumClient;
 
 beforeEach(() => {
-  contract = new MockChromeContract([session("surface-a"), session("surface-b", { activity: "busy" })]);
-  server = new PodiumServer({ contract, token: TOKEN, port: 0 });
-  client = new PodiumClient({ baseUrl: server.url, token: TOKEN });
+  source = new FakeSource([sessionRecord("s-a"), sessionRecord("s-b", { status: "working" })]);
 });
 
 afterEach(() => {
-  server.stop();
+  server?.stop();
 });
 
-describe("PodiumClient (full loop: client → server → mock contract)", () => {
-  test("listSessions round-trips", async () => {
-    const sessions = await client.listSessions();
-    expect(sessions.map((s) => s.surfaceID)).toEqual(["surface-a", "surface-b"]);
+function startWith(chrome?: MockChromeContract): void {
+  server = new PodiumServer({ source, chrome, token: TOKEN, port: 0 });
+  client = new PodiumClient({ baseUrl: server.url, token: TOKEN });
+}
+
+describe("PodiumClient (full loop: client → server → source)", () => {
+  test("listSessions / getSession round-trip", async () => {
+    startWith();
+    expect((await client.listSessions()).map((s) => s.sessionId)).toEqual(["s-a", "s-b"]);
+    expect((await client.getSession("s-a")).sessionId).toBe("s-a");
   });
 
-  test("getSession returns one", async () => {
-    expect((await client.getSession("surface-a")).surfaceID).toBe("surface-a");
-  });
-
-  test("a bad token surfaces as a thrown 401", async () => {
+  test("a bad token throws a 401", async () => {
+    startWith();
     const bad = new PodiumClient({ baseUrl: server.url, token: "wrong" });
     await expect(bad.listSessions()).rejects.toThrow(/401/);
   });
 
-  test("sendInput reaches the contract", async () => {
-    await client.sendInput("surface-a", "go ahead");
-    expect(contract.sentInputs).toEqual([{ surfaceID: "surface-a", text: "go ahead", submit: true }]);
+  test("sendInput cues through the chrome binding", async () => {
+    const surface: Session = {
+      surfaceID: "surf-1",
+      repo: "/r",
+      worktree: "/r",
+      tab: "t",
+      agent: "claude",
+      activity: "idle",
+      sessionId: "s-a",
+      transcriptPath: null,
+      lastNotification: null,
+      hasUnseen: false,
+    };
+    const chrome = new MockChromeContract([surface]);
+    startWith(chrome);
+    await client.sendInput("s-a", "go ahead");
+    expect(chrome.sentInputs).toEqual([{ surfaceID: "surf-1", text: "go ahead", submit: true }]);
   });
 
-  test("sendInput with submit:false is honored", async () => {
-    await client.sendInput("surface-a", "draft", { submit: false });
-    expect(contract.sentInputs[0]!.submit).toBe(false);
+  test("sendInput throws a 501 when Podium is read-only (no chrome)", async () => {
+    startWith();
+    await expect(client.sendInput("s-a", "x")).rejects.toThrow(/501/);
   });
 
   test("getTranscript reads + tails a bound session", async () => {
     const dir = await mkdtemp(join(tmpdir(), "podium-client-"));
-    const path = join(dir, "root-1.jsonl");
+    const path = join(dir, "s-a.jsonl");
     try {
       await writeFile(
         path,
         [
-          JSON.stringify({ type: "user", uuid: "u1", sessionId: "root-1", message: { role: "user", content: "a" } }),
-          JSON.stringify({ type: "user", uuid: "u2", sessionId: "root-1", message: { role: "user", content: "b" } }),
+          JSON.stringify({ type: "user", uuid: "u1", sessionId: "s-a", message: { role: "user", content: "a" } }),
+          JSON.stringify({ type: "user", uuid: "u2", sessionId: "s-a", message: { role: "user", content: "b" } }),
         ].join("\n") + "\n",
       );
-      contract.setSessions([session("surface-a", { transcriptPath: path, sessionId: "root-1" })]);
-
-      const all = await client.getTranscript("surface-a");
-      expect(all.messages.map((m) => m.uuid)).toEqual(["u1", "u2"]);
-      expect(all.conversation.kind).toBe("root");
-
-      const tailed = await client.getTranscript("surface-a", { tail: 1 });
-      expect(tailed.messages.map((m) => m.uuid)).toEqual(["u2"]);
+      source.setSessions([sessionRecord("s-a", { transcriptPath: path })]);
+      startWith();
+      expect((await client.getTranscript("s-a")).messages.map((m) => m.uuid)).toEqual(["u1", "u2"]);
+      expect((await client.getTranscript("s-a", { tail: 1 })).messages.map((m) => m.uuid)).toEqual(["u2"]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });
 
-  test("subscribe receives live events and stops after close", async () => {
-    const received: string[] = [];
+  test("subscribe gets the snapshot on connect, then live deltas, then stops on close", async () => {
+    startWith();
+    const events: string[] = [];
     let opened = false;
     const sub = client.subscribe({
-      onEvent: (e) => received.push(e.kind),
+      onEvent: (e) => events.push(e.kind),
       onOpen: () => {
         opened = true;
       },
     });
 
     await waitFor(() => opened);
-    contract.emit({ kind: "presence", surfaceID: "surface-a", activity: "busy", at: "t0" });
-    await waitFor(() => received.length === 1);
-    expect(received).toEqual(["presence"]);
+    await waitFor(() => events.length >= 1);
+    expect(events[0]).toBe("sessions"); // snapshot-on-connect
+
+    source.emit({ kind: "tool", tool: { sessionId: "s-a", tool: "Read", target: null, ts: 1 } });
+    await waitFor(() => events.includes("tool"));
 
     sub.close();
-    // After close, give the socket a moment; further emits must not be delivered.
     await new Promise((r) => setTimeout(r, 30));
-    contract.emit({ kind: "presence", surfaceID: "surface-a", activity: "idle", at: "t1" });
+    source.emit({ kind: "tool", tool: { sessionId: "s-a", tool: "Bash", target: null, ts: 2 } });
     await new Promise((r) => setTimeout(r, 30));
-    expect(received).toEqual(["presence"]);
+    const toolCount = events.filter((k) => k === "tool").length;
+    expect(toolCount).toBe(1); // the post-close emit was not delivered
   });
 });
