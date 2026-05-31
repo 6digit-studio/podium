@@ -92,6 +92,23 @@ Shape Podium will target:
 ```
 supacode owns bracketed-paste + readiness gating; Podium just relays.
 
+### Liveness / sign-of-life (new — event stream)
+
+The transcript file and the presence states only change at discrete points, so
+neither tells you "alive and churning" vs "stalled." supacode observes **per-
+surface output activity** (that the surface is *changing* — change-detection, not
+scraping; it never reads the bytes) and emits debounced edges on the event stream:
+
+```jsonc
+// pushed over the chrome event stream (and relayed by Podium on WS /events):
+{ "kind": "liveness", "surfaceID": "<uuid>", "live": "1", "lastActivityAt": "<iso8601>" }
+```
+
+- `live = output within ~1.5s`; emit **transitions** (`live↔quiet`), not per byte.
+- **Liveness ≠ progress.** Orthogonal to `activity` (busy/awaiting/idle). The
+  combination is the value: `activity==busy && !live for > T` ⇒ a **stalled**
+  session. Surface that as a chat-style "typing…/quiet" indicator.
+
 ### Binding (the cornerstone, supacode-side)
 On the agent's `session_start` hook, supacode captures Claude's `session_id` /
 `transcript_path` / `cwd` (already on the hook's stdin) and binds them to

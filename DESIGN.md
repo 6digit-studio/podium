@@ -61,7 +61,10 @@ chrome.
   file directly).
 - `POST /sessions/:id/input` `{ text, submit }` → relays to the chrome's
   `sendInput`. **Privileged.**
-- `WS /events` → live activity / "your turn" / notification stream.
+- `WS /events` → live stream: presence (busy/awaiting/idle), notifications, and
+  **liveness** (chat-style "sign of life" — the agent's working animation as a
+  debounced `live↔quiet` heartbeat; see the contract doc). `busy && quiet > T` ⇒
+  a stalled-session signal.
 
 ### Security — v1, not a later pass
 
