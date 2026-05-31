@@ -1,0 +1,32 @@
+// Public library surface. Consumers (e.g. Cordial) import from here.
+// `src/index.ts` is the runnable server entrypoint; this is the library barrel.
+
+// Orchestrator-facing client — the main thing external consumers want.
+export * from "./client/index.ts";
+
+// Domain types shared across the seam.
+export type {
+  Activity,
+  ChromeContract,
+  ContractEvent,
+  Session,
+  SendInputArgs,
+} from "./contract/types.ts";
+export type {
+  ConversationKind,
+  ConversationRef,
+  ConversationTree,
+  ToolUse,
+  TranscriptDocument,
+  TranscriptMessage,
+  TranscriptRole,
+} from "./transcript/types.ts";
+
+// Server + contract building blocks, for embedding Podium or testing against it.
+export { PodiumServer, type PodiumServerOptions } from "./api/server.ts";
+export { mintToken } from "./api/auth.ts";
+export { MemoryAuditLog, type AuditEntry, type AuditSink } from "./api/audit.ts";
+export { MockChromeContract } from "./contract/mock.ts";
+export { UnixSocketChromeContract, type UnixSocketOptions } from "./contract/socket.ts";
+export { parseTranscript, TranscriptTail } from "./transcript/reader.ts";
+export { discoverConversationTree } from "./transcript/conversations.ts";

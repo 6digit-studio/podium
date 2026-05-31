@@ -6,13 +6,25 @@ exact wire protocol Podium talks to). This file is the **start-here orientation.
 
 ## Where we are
 
-- Pre-implementation. Repo is scaffolded; **no code yet.** Stack decided: **Bun +
-  TypeScript.**
-- **Layer 1 (supacode) does not exist yet.** The `sessions` query and `sendInput`
-  command are *proposed* (see the contract doc). So **build against a mock** of the
-  socket contract; swap to the real socket once supacode lands it.
-- This work is independent of supacode changes and fully unit-testable — it does
-  not block on the chrome-side work or the "run locally for days" rollout posture.
+- **First slice built and pushed** (`6digit-studio/podium`, private). Bun + TS.
+  `bun test` → all green; `bun run typecheck` clean. Layers:
+  - `src/contract/` — `ChromeContract` + `MockChromeContract` + real
+    `UnixSocketChromeContract` (node:net); string-row wire parsing.
+  - `src/transcript/` — parse + tail Claude JSONL; **sub-agent conversation tree**
+    (root + children, parentage from `<root>/subagents/agent-*.jsonl`).
+  - `src/api/` — `Bun.serve` HTTP+WS (`PodiumServer`): `GET /sessions`,
+    `/sessions/:id[/conversations]`, `/sessions/:id/transcript`, `POST …/input`,
+    `WS /events`. 127.0.0.1 + bearer token + audited input.
+  - `src/client/` — `PodiumClient`, the orchestrator-facing consumer (what Cordial
+    imports). Public library surface is `src/mod.ts`.
+  - `src/index.ts` — runnable server. `PODIUM_MOCK=1 bun start` serves a mock.
+- **Layer 1 (supacode) still does not exist.** The `sessions` query and `sendInput`
+  command are *proposed* (see the contract doc). Everything runs against the mock;
+  swap `UnixSocketChromeContract` in once supacode lands them. Real **liveness** over
+  WS also needs supacode's push channel — until then the socket client only polls
+  presence deltas (liveness is mock-only).
+- Next natural slices: the stalled-session signal (`busy && quiet > T`), a thin
+  orchestrator behavior on top of `PodiumClient`, then integrate with Cordial.
 
 ## What Podium is (one line)
 

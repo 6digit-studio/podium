@@ -4,7 +4,10 @@
   "private": true,
   "type": "module",
   "description": "Local orchestration server adjacent to a terminal chrome — list, read, cue every running coding-agent session.",
-  "module": "src/index.ts",
+  "module": "src/mod.ts",
+  "exports": {
+    ".": "./src/mod.ts"
+  },
   "scripts": {
     "start": "bun run src/index.ts",
     "dev": "bun --watch run src/index.ts",
