@@ -1,0 +1,69 @@
+// Session sources — where Podium's session list comes from. Today: the on-disk
+// Claude Code journals (JournalSessionSource). Later, a chrome can *enrich* this
+// (accurate presence, surface binding) and add cueing — but the read model lives
+// here, source-side, so Podium serves real sessions with no chrome attached.
+
+/** Derived liveness/attention status for a session. */
+export type SessionStatus =
+  | "blocked" // a tool_use with no matching tool_result yet — waiting on the human
+  | "working" // recent activity, no outstanding human gate
+  | "idle" // no recent activity, process may still be alive
+  | "stale"; // no activity for a long while
+
+/** Aggregated, UI-facing view of one session (what a dashboard renders). */
+export interface SessionRecord {
+  sessionId: string;
+  cwd: string;
+  gitBranch: string | null;
+  /** From an `ai-title` entry, if seen. */
+  title: string | null;
+  status: SessionStatus;
+  /** Last assistant stop_reason was "tool_use" AND recent → show the spinner. */
+  working: boolean;
+  /** Epoch ms — any journal entry (drives liveness/pruning). */
+  lastActivity: number;
+  /** Epoch ms of the last genuine human prompt (drives camera focus — NOT tool churn). */
+  lastPromptAt: number;
+  /** Most recent assistant text, for the card subtitle. */
+  lastText: string | null;
+  /** Most recent genuine human prompt. */
+  lastPrompt: string | null;
+  /** The unanswered tool_use, if blocked. */
+  pendingTool: { name: string; id: string } | null;
+  /** Most recent tool_use (matched or not). */
+  latestTool: { name: string; target?: string } | null;
+  toolCallCount: number;
+  isSidechain: boolean;
+  turnCount: number;
+  /** Absolute path to the root transcript JSONL (for transcript / conversation-tree reads). */
+  transcriptPath: string | null;
+}
+
+/**
+ * A live tool_use, emitted the moment it's tailed (NOT during backfill). Drives
+ * the consumer's soundscape / edit nodes.
+ */
+export interface ToolEvent {
+  sessionId: string;
+  tool: string; // Edit | Write | Bash | Read | …
+  target: string | null;
+  ts: number;
+  /** For edit tools only: the before/after text driving a diff node (capped). */
+  oldText?: string | null;
+  newText?: string | null;
+}
+
+/** Events a source pushes: a fresh full snapshot, or a live tool call. */
+export type SourceEvent =
+  | { kind: "sessions"; sessions: SessionRecord[] }
+  | { kind: "tool"; tool: ToolEvent };
+
+/** What Podium reads sessions from. A chrome may later enrich/extend this. */
+export interface SessionSource {
+  start(): Promise<void>;
+  stop(): void;
+  /** All known sessions, freshest first. */
+  snapshot(): SessionRecord[];
+  /** Subscribe to live source events. Returns an unsubscribe function. */
+  subscribe(listener: (event: SourceEvent) => void): () => void;
+}
