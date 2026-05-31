@@ -11,10 +11,13 @@
 
 import type { ChromeContract } from "./contract/types.ts";
 import { MockChromeContract } from "./contract/mock.ts";
-import { JournalSessionSource } from "./source/journal.ts";
+import { CompositeSessionSource, CursorSessionSource, JournalSessionSource } from "./source/index.ts";
 import { mintToken, PodiumServer } from "./api/index.ts";
 
-const source = new JournalSessionSource();
+const source = new CompositeSessionSource([
+  new JournalSessionSource(),
+  new CursorSessionSource(),
+]);
 await source.start();
 
 let chrome: ChromeContract | undefined;
@@ -51,7 +54,7 @@ const server = new PodiumServer({
 });
 
 console.error(`[podium] listening on ${server.url}`);
-console.error(`[podium] serving ${source.snapshot().length} sessions from ~/.claude/projects`);
+console.error(`[podium] serving ${source.snapshot().length} sessions (Claude Code + Cursor)`);
 console.error(`[podium] token: ${token}`);
 
 const shutdown = () => {

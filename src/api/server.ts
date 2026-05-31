@@ -47,8 +47,19 @@ interface SocketData {
 
 const JSON_HEADERS = { "content-type": "application/json" } as const;
 
+/** Localhost orchestrators (Cordial's views:// webview, etc.) need CORS on fetch. */
+const CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-allow-headers": "authorization, content-type",
+} as const;
+
+function withCors(headers: Record<string, string> = {}): Record<string, string> {
+  return { ...CORS_HEADERS, ...headers };
+}
+
 function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: JSON_HEADERS });
+  return new Response(JSON.stringify(body), { status, headers: withCors(JSON_HEADERS) });
 }
 
 function error(status: number, message: string): Response {
@@ -121,6 +132,10 @@ export class PodiumServer {
     request: Request,
     server: Server<SocketData>,
   ): Promise<Response | undefined> {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: withCors() });
+    }
+
     const url = new URL(request.url);
     const path = url.pathname;
 

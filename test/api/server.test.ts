@@ -48,8 +48,11 @@ describe("auth", () => {
 describe("GET /sessions", () => {
   test("returns the source snapshot", async () => {
     start();
-    const body = (await (await authed("/sessions")).json()) as { sessions: { sessionId: string }[] };
+    const body = (await (await authed("/sessions")).json()) as {
+      sessions: { sessionId: string; harness: string }[];
+    };
     expect(body.sessions.map((s) => s.sessionId)).toEqual(["s-a", "s-b"]);
+    expect(body.sessions.every((s) => s.harness === "claude-code")).toBe(true);
   });
 
   test("GET /sessions/:id finds by sessionId; 404 otherwise", async () => {

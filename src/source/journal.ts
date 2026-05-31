@@ -396,6 +396,7 @@ export class JournalSessionSource implements SessionSource {
   private toRecord(acc: SessionAccumulator): SessionRecord {
     const first = [...acc.outstandingTools.entries()][0];
     return {
+      harness: "claude-code",
       sessionId: acc.sessionId,
       cwd: acc.cwd,
       gitBranch: acc.gitBranch,

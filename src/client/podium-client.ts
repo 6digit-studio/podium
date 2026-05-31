@@ -65,7 +65,10 @@ export class PodiumClient {
   constructor(options: PodiumClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/$/, "");
     this.token = options.token;
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    // Bind the default fetch to globalThis: browsers throw "Illegal invocation"
+    // when `fetch` is called as a method of any object other than the window.
+    // Bun/Node don't care, which is why this only ever bit the CEF webview.
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.webSocketImpl = options.webSocketImpl ?? globalThis.WebSocket;
   }
 
@@ -145,10 +148,15 @@ export class PodiumClient {
   }
 
   private async requestJSON<T>(path: string, init: RequestInit): Promise<T> {
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      ...init,
-      headers: { authorization: `Bearer ${this.token}`, ...(init.headers ?? {}) },
-    });
+    // Carry the token as a `?token=` query param rather than an Authorization
+    // header. An Authorization header makes the request "non-simple", forcing a
+    // CORS preflight — and a preflight from the webview's views:// origin to the
+    // loopback server is denied by Chromium's Local Network Access gate. Simple
+    // requests sail through (verified empirically). The WS endpoint already
+    // authenticates the same way (extractToken reads ?token= server-side).
+    const url = new URL(`${this.baseUrl}${path}`);
+    url.searchParams.set("token", this.token);
+    const response = await this.fetchImpl(url.toString(), init);
     const text = await response.text();
     if (!response.ok) {
       throw new Error(`podium ${init.method ?? "GET"} ${path} → ${response.status}: ${text}`);

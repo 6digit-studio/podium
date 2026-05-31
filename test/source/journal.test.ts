@@ -48,6 +48,7 @@ describe("JournalSessionSource ingestion", () => {
         source.stop();
 
         expect(s).toBeDefined();
+        expect(s!.harness).toBe("claude-code");
         expect(s!.sessionId).toBe("s1");
         expect(s!.cwd).toBe("/r/a");
         expect(s!.gitBranch).toBe("main");

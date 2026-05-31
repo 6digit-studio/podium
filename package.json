@@ -6,7 +6,9 @@
   "description": "Local orchestration server adjacent to a terminal chrome — list, read, cue every running coding-agent session.",
   "module": "src/mod.ts",
   "exports": {
-    ".": "./src/mod.ts"
+    ".": "./src/mod.ts",
+    "./client": "./src/client/index.ts",
+    "./source/types": "./src/source/types.ts"
   },
   "scripts": {
     "start": "bun run src/index.ts",

@@ -3,6 +3,12 @@
 // (accurate presence, surface binding) and add cueing — but the read model lives
 // here, source-side, so Podium serves real sessions with no chrome attached.
 
+/**
+ * Canonical agent harness id. Aligns with prose's `SourceType` vocabulary so
+ * read adapters, the API, and (later) the chrome wire stay consistent.
+ */
+export type HarnessId = "claude-code" | "codex" | "opencode" | "cursor" | "antigravity";
+
 /** Derived liveness/attention status for a session. */
 export type SessionStatus =
   | "blocked" // a tool_use with no matching tool_result yet — waiting on the human
@@ -12,6 +18,8 @@ export type SessionStatus =
 
 /** Aggregated, UI-facing view of one session (what a dashboard renders). */
 export interface SessionRecord {
+  /** Which agent harness produced this session. Load-bearing once multiple adapters fan in. */
+  harness: HarnessId;
   sessionId: string;
   cwd: string;
   gitBranch: string | null;

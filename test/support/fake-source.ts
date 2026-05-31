@@ -37,6 +37,7 @@ export class FakeSource implements SessionSource {
 
 export function sessionRecord(sessionId: string, overrides: Partial<SessionRecord> = {}): SessionRecord {
   return {
+    harness: "claude-code",
     sessionId,
     cwd: "/repo",
     gitBranch: "main",

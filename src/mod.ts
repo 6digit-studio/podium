@@ -6,6 +6,7 @@ export * from "./client/index.ts";
 
 // Domain types shared across the seam.
 export type {
+  HarnessId,
   SessionRecord,
   SessionSource,
   SessionStatus,
@@ -13,6 +14,8 @@ export type {
   ToolEvent,
 } from "./source/types.ts";
 export { JournalSessionSource, type JournalSessionSourceOptions } from "./source/journal.ts";
+export { CursorSessionSource, decodeCursorProjectCwd, type CursorSessionSourceOptions } from "./source/cursor.ts";
+export { CompositeSessionSource } from "./source/composite.ts";
 export type {
   Activity,
   ChromeContract,
