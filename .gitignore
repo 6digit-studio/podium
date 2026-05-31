@@ -1,0 +1,17 @@
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Logs / local state
+*.log
+.podium/
+*.local
+
+# Runtime artifacts (fill in once a stack is chosen)
+node_modules/
+dist/
+build/
+.env
+.env.*
