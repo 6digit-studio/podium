@@ -54,6 +54,62 @@ tails live. It only needs supacode for the *binding* (which file is which sessio
 and for *cueing* (injection). Transcript content never round-trips through the
 chrome.
 
+### Source-agnostic reads vs. chrome-bound binding (the multi-harness model)
+
+Two responsibilities split cleanly across the seam, and it's worth being explicit
+because it's what makes Podium harness-agnostic:
+
+- **Read side — Podium's, source-pluggable, pure off-disk.** Each agent harness
+  writes its own transcript format in its own location (Claude Code: JSONL under
+  `~/.claude/projects/**`; Codex: `~/.codex/sessions/**`; others elsewhere). So
+  *monitoring the session files* is Podium's job, via a **per-harness reader
+  adapter**. This is a proven pattern — the `prose` CLI on this machine already
+  reads Claude Code, ACP, Codex, and opencode session files behind one interface.
+  Adding a harness = adding an adapter; no chrome change needed for read-only
+  monitoring. Claude Code is the first adapter; Codex, antigravity, etc. follow.
+- **Bind / cue side — the chrome's, per-harness.** The files alone can't tell you
+  *which live terminal surface* a transcript belongs to, can't give a continuous
+  liveness heartbeat (only the chrome sees the live PTY), and can't type into the
+  session. Those three — `surfaceID ↔ session ↔ transcript` binding, liveness, and
+  `sendInput` — come through the chrome contract, and the chrome installs the
+  hooks / env injection per harness (supacode's `AgentIntegrationFactory` already
+  does this per-agent).
+
+So a *new* harness is read-only with just a Podium adapter; **full bidirectional
+orchestration** of it also needs the chrome to bind + cue it. Read is universal and
+file-based; bind/cue is chrome-mediated and per-harness.
+
+### Sub-agents are first-class: conversations form a tree
+
+A coding agent can spawn sub-agents (Claude Code's Task tool), and those are not a
+side note — they're where a lot of the real work happens. So **a conversation can
+have a parent conversation.** Podium models each session's transcripts as a tree:
+one **root** conversation plus N **sub-agent** children, each child knowing its
+parent.
+
+This is encoded on disk, not invented. Claude Code stores a root session at
+`<project>/<rootSessionId>.jsonl` and each sub-agent at
+`<project>/<rootSessionId>/subagents/agent-<agentId>.jsonl`. Inside a sub-agent
+file every entry carries `isSidechain: true`, its own `agentId`, and a `sessionId`
+that is **the parent/root id** (not its own). Podium's reader derives the tree from
+exactly that (`ConversationRef` / `ConversationTree`, `discoverConversationTree`).
+
+**The boundary that matters:** sub-agents are first-class at the *conversation /
+transcript* layer, but **not** at the live-`Session` / surface layer. A sub-agent
+has no terminal surface of its own — it runs inside its parent's surface/PTY. So:
+
+- The chrome contract stays **one `Session` per surface**. No sub-agent fields on
+  the wire; the chrome doesn't need to know about the tree.
+- Sub-agent structure is a **read-side, on-disk** concept Podium discovers itself.
+- Cueing still targets the *surface* (the root); you don't inject into a sub-agent
+  directly — it isn't at a prompt you can type into.
+- Liveness/presence of a running sub-agent shows up naturally as the parent
+  surface being `busy` + live (the PTY heartbeat already covers it).
+
+So `GET /sessions/:id/transcript` can return the root, and the conversation tree
+lets a client expand into any sub-agent's transcript — orchestrators can read what a
+sub-agent did without that sub-agent ever being a separate addressable session.
+
 ## Podium's API (network-facing)
 
 - `GET /sessions` → the registry + presence (proxied from the chrome).
