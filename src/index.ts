@@ -20,6 +20,7 @@ import { FileTranscriptReader, OpencodeTranscriptReader } from "./transcript/ind
 import { mintToken, PodiumServer } from "./api/index.ts";
 
 const opencodeDbPath = join(homedir(), ".local", "share", "opencode", "opencode.db");
+const sourceLabels: string[] = ["Claude Code", "Cursor"];
 const sources: SessionSource[] = [new JournalSessionSource(), new CursorSessionSource()];
 const transcriptReaders: Record<string, FileTranscriptReader | OpencodeTranscriptReader> = {
   "claude-code": new FileTranscriptReader(),
@@ -28,6 +29,7 @@ const transcriptReaders: Record<string, FileTranscriptReader | OpencodeTranscrip
 if (existsSync(opencodeDbPath)) {
   sources.push(new OpencodeSessionSource({ dbPath: opencodeDbPath }));
   transcriptReaders.opencode = new OpencodeTranscriptReader({ db: new Database(opencodeDbPath, { readonly: true }) });
+  sourceLabels.push("OpenCode");
 }
 
 const source = new CompositeSessionSource(sources);
@@ -68,7 +70,7 @@ const server = new PodiumServer({
 });
 
 console.error(`[podium] listening on ${server.url}`);
-console.error(`[podium] serving ${source.snapshot().length} sessions (Claude Code + Cursor)`);
+console.error(`[podium] serving ${source.snapshot().length} sessions (${sourceLabels.join(" + ")})`);
 console.error(`[podium] token: ${token}`);
 
 const shutdown = () => {
