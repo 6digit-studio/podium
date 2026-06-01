@@ -84,6 +84,11 @@ export class OpencodeSessionSource implements SessionSource {
   private db: Database | null = null;
   private sessions = new Map<string, SessionAccumulator>();
   private partCursors = new Map<string, number>();
+  /** Part ids already applied at exactly the current cursor ms, per session. The
+   *  tail queries `time_updated >= cursor` (not `> cursor`) so a part written in
+   *  the same ms as a prior poll's max is not dropped; this set dedupes the
+   *  boundary parts we re-fetch each round. */
+  private boundaryParts = new Map<string, Set<string>>();
   private lastSessionTimeSeen = 0;
   private tick: ReturnType<typeof setInterval> | null = null;
   private listeners = new Set<(event: SourceEvent) => void>();
@@ -171,7 +176,7 @@ export class OpencodeSessionSource implements SessionSource {
       .all(cutoff);
     for (const row of sessionRows) {
       const acc = this.upsertSession(row);
-      this.ingestAllParts(db, acc);
+      this.ingestPartsSince(db, acc);
     }
     if (sessionRows.length > 0) {
       this.lastSessionTimeSeen = Math.max(...sessionRows.map((r) => r.time_updated));
@@ -242,33 +247,11 @@ export class OpencodeSessionSource implements SessionSource {
     return acc;
   }
 
-  private ingestAllParts(db: Database, acc: SessionAccumulator): void {
-    const parts = db
-      .query<PartRow, [string]>(
-        `SELECT p.id, p.message_id, p.time_created, p.time_updated,
-                json_extract(m.data, '\$.role') AS role,
-                json_extract(p.data, '\$.type') AS type,
-                json_extract(p.data, '\$.text') AS text,
-                json_extract(p.data, '\$.tool') AS tool,
-                json_extract(p.data, '\$.callID') AS call_id,
-                json_extract(p.data, '\$.state.status') AS tool_status,
-                json_extract(p.data, '\$.state.input') AS tool_input
-           FROM part p
-           JOIN message m ON m.id = p.message_id
-          WHERE p.session_id = ?
-          ORDER BY p.time_created ASC`,
-      )
-      .all(acc.sessionId);
-    let maxTime = this.partCursors.get(acc.sessionId) ?? 0;
-    for (const part of parts) {
-      this.applyPart(acc, part);
-      if (part.time_updated > maxTime) maxTime = part.time_updated;
-    }
-    this.partCursors.set(acc.sessionId, maxTime);
-  }
-
   private ingestPartsSince(db: Database, acc: SessionAccumulator): void {
     const cursor = this.partCursors.get(acc.sessionId) ?? 0;
+    const seen = this.boundaryParts.get(acc.sessionId) ?? new Set<string>();
+    // `>=` (not `>`): re-fetch parts at the boundary ms so a same-ms straggler
+    // isn't lost. `seen` dedupes the boundary parts we already applied.
     const parts = db
       .query<PartRow, [string, number]>(
         `SELECT p.id, p.message_id, p.time_created, p.time_updated,
@@ -282,16 +265,22 @@ export class OpencodeSessionSource implements SessionSource {
            FROM part p
            JOIN message m ON m.id = p.message_id
           WHERE p.session_id = ?
-            AND p.time_updated > ?
+            AND p.time_updated >= ?
           ORDER BY p.time_created ASC`,
       )
       .all(acc.sessionId, cursor);
     let maxTime = cursor;
     for (const part of parts) {
+      if (part.time_updated === cursor && seen.has(part.id)) continue;
       this.applyPart(acc, part);
       if (part.time_updated > maxTime) maxTime = part.time_updated;
     }
+    const nextBoundary = new Set<string>();
+    for (const part of parts) {
+      if (part.time_updated === maxTime) nextBoundary.add(part.id);
+    }
     this.partCursors.set(acc.sessionId, maxTime);
+    this.boundaryParts.set(acc.sessionId, nextBoundary);
   }
 
   private applyPart(acc: SessionAccumulator, part: PartRow): void {
@@ -374,7 +363,13 @@ export class OpencodeSessionSource implements SessionSource {
 
   private deriveStatus(acc: SessionAccumulator): SessionStatus {
     const age = this.now() - acc.lastActivity;
-    if (acc.outstandingTools.size > 0) return "blocked";
+    // An outstanding tool in OpenCode is the agent autonomously executing (a
+    // running bash/build), NOT a human gate. `blocked` means "waiting on the
+    // human" (see SessionStatus) and drives attention-routing — reporting it
+    // for autonomous execution would falsely cue the orchestrator. So an
+    // outstanding tool is `working`, not `blocked`. OpenCode has no
+    // permission-prompt equivalent in this data, so nothing maps to `blocked`.
+    if (acc.outstandingTools.size > 0) return "working";
     if (age <= WORKING_WINDOW) return "working";
     if (age >= STALE_WINDOW) return "stale";
     return "idle";

@@ -164,7 +164,7 @@ describe("OpencodeSessionSource ingestion", () => {
     expect(s!.transcriptPath).toBeNull();
   });
 
-  test("a pending tool call makes the session blocked", async () => {
+  test("an outstanding tool call is `working`, not `blocked` (autonomous execution, not a human gate)", async () => {
     const db = freshDb();
     insertSession(db, {
       id: "s2",
@@ -189,7 +189,10 @@ describe("OpencodeSessionSource ingestion", () => {
     const [s] = source.snapshot();
     source.stop();
 
-    expect(s!.status).toBe("blocked");
+    expect(s!.status).toBe("working");
+    expect(s!.working).toBe(true);
+    // pendingTool still surfaces *which* tool is outstanding; the status just no
+    // longer claims the human is being waited on.
     expect(s!.pendingTool).toEqual({ id: "c9", name: "bash" });
     expect(s!.toolCallCount).toBe(1);
   });
@@ -374,6 +377,45 @@ describe("OpencodeSessionSource ingestion", () => {
     const b2 = source.snapshot().find((r) => r.sessionId === "b");
     expect(a2!.turnCount).toBe(2);
     expect(b2!.turnCount).toBe(1);
+    source.stop();
+  });
+
+  test("a part written in the SAME millisecond as the cursor max is not dropped", async () => {
+    // Regression for the cursor-boundary bug: the tail used `time_updated > cursor`,
+    // so a part committed in the same ms as the current cursor max (but visible only to
+    // a later poll) was excluded forever. The live DB has 44 real (non-migration)
+    // collision groups where 2+ parts in a session share an exact time_updated ms.
+    const db = freshDb();
+    insertSession(db, { id: "s", projectId: "p1", directory: "/r", title: "t", timeCreated: T0, timeUpdated: T0 + 1000 });
+    insertMessage(db, { id: "m", sessionId: "s", timeCreated: T0, timeUpdated: T0 + 1000, role: "assistant" });
+    insertPart(db, {
+      id: "pt1",
+      messageId: "m",
+      sessionId: "s",
+      timeCreated: T0 + 1000,
+      timeUpdated: T0 + 1000,
+      data: { type: "tool", tool: "read", callID: "c1", state: { status: "completed", input: { filePath: "a" } } },
+    });
+
+    const source = new OpencodeSessionSource({ db, backfillMinutes: 999, now: clock(T0 + 2000) });
+    await source.start();
+    expect(source.snapshot()[0]!.toolCallCount).toBe(1);
+
+    // Second tool call, distinct callID, committed at the SAME ms as the cursor max.
+    insertPart(db, {
+      id: "pt2",
+      messageId: "m",
+      sessionId: "s",
+      timeCreated: T0 + 1000,
+      timeUpdated: T0 + 1000,
+      data: { type: "tool", tool: "bash", callID: "c2", state: { status: "completed", input: { command: "ls" } } },
+    });
+    source.poll();
+    expect(source.snapshot()[0]!.toolCallCount).toBe(2);
+
+    // And a no-op poll must not re-count the boundary parts.
+    source.poll();
+    expect(source.snapshot()[0]!.toolCallCount).toBe(2);
     source.stop();
   });
 
