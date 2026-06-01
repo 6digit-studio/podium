@@ -6,6 +6,7 @@ import { MockChromeContract } from "../../src/contract/mock.ts";
 import type { Session } from "../../src/contract/types.ts";
 import { MemoryAuditLog } from "../../src/api/audit.ts";
 import { PodiumServer } from "../../src/api/server.ts";
+import { FileTranscriptReader } from "../../src/transcript/index.ts";
 import { FakeSource, sessionRecord } from "../support/fake-source.ts";
 
 const TOKEN = "test-token-abc";
@@ -16,7 +17,14 @@ let server: PodiumServer;
 let base: string;
 
 function start(chrome?: MockChromeContract): void {
-  server = new PodiumServer({ source, chrome, token: TOKEN, audit, port: 0 });
+  server = new PodiumServer({
+    source,
+    chrome,
+    token: TOKEN,
+    audit,
+    port: 0,
+    transcriptReaders: { "claude-code": new FileTranscriptReader() },
+  });
   base = server.url.replace(/\/$/, "");
 }
 

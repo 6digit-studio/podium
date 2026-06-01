@@ -5,8 +5,10 @@ export type {
   ToolUse,
   TranscriptDocument,
   TranscriptMessage,
+  TranscriptReader,
   TranscriptRole,
 } from "./types.ts";
+export { TranscriptUnavailable } from "./types.ts";
 export { parseTranscript, TranscriptTail, type TranscriptTailOptions } from "./reader.ts";
 export {
   discoverConversationTree,
@@ -14,3 +16,4 @@ export {
   rootRef,
   subAgentsDir,
 } from "./conversations.ts";
+export { FileTranscriptReader } from "./file-reader.ts";

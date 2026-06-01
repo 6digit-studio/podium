@@ -12,6 +12,7 @@
 import type { ChromeContract } from "./contract/types.ts";
 import { MockChromeContract } from "./contract/mock.ts";
 import { CompositeSessionSource, CursorSessionSource, JournalSessionSource } from "./source/index.ts";
+import { FileTranscriptReader } from "./transcript/index.ts";
 import { mintToken, PodiumServer } from "./api/index.ts";
 
 const source = new CompositeSessionSource([
@@ -19,6 +20,11 @@ const source = new CompositeSessionSource([
   new CursorSessionSource(),
 ]);
 await source.start();
+
+const transcriptReaders = {
+  "claude-code": new FileTranscriptReader(),
+  cursor: new FileTranscriptReader(),
+};
 
 let chrome: ChromeContract | undefined;
 if (process.env.PODIUM_MOCK === "1") {
@@ -50,6 +56,7 @@ const server = new PodiumServer({
   source,
   chrome,
   token,
+  transcriptReaders,
   port: Number.parseInt(process.env.PODIUM_PORT ?? "7878", 10),
 });
 

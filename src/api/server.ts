@@ -18,13 +18,11 @@
 //   POST /sessions/:id/input  { text, submit } → cue the session (needs a chrome)
 //   WS   /events                              → snapshot on connect, then deltas
 
-import { readFile } from "node:fs/promises";
 import type { Server, ServerWebSocket } from "bun";
 import type { ChromeContract, ContractEvent } from "../contract/types.ts";
-import type { SessionRecord, SessionSource, SourceEvent } from "../source/types.ts";
+import type { HarnessId, SessionRecord, SessionSource, SourceEvent } from "../source/types.ts";
 import { parseTranscript } from "../transcript/reader.ts";
-import { discoverConversationTree } from "../transcript/conversations.ts";
-import type { ConversationRef } from "../transcript/types.ts";
+import { TranscriptUnavailable, type ConversationRef, type ConversationTree, type TranscriptReader } from "../transcript/types.ts";
 import { extractToken, tokenMatches } from "./auth.ts";
 import { MemoryAuditLog, type AuditSink } from "./audit.ts";
 
@@ -39,6 +37,13 @@ export interface PodiumServerOptions {
   hostname?: string;
   /** 0 = pick a free port (handy for tests). */
   port?: number;
+  /**
+   * Per-harness transcript readers. The server picks one based on
+   * `session.harness` for `/conversations` and `/transcript` requests.
+   * A missing reader for a session's harness → 409 (consistent with the
+   * pre-seam behavior of "no transcript path → 409").
+   */
+  transcriptReaders?: Partial<Record<HarnessId, TranscriptReader>>;
 }
 
 interface SocketData {
@@ -71,6 +76,7 @@ export class PodiumServer {
   private readonly chrome: ChromeContract | null;
   private readonly token: string;
   private readonly audit: AuditSink;
+  private readonly transcriptReaders: Partial<Record<HarnessId, TranscriptReader>>;
   private readonly clients = new Set<ServerWebSocket<SocketData>>();
   private readonly server: Server<SocketData>;
   private readonly unsubscribes: Array<() => void> = [];
@@ -80,6 +86,7 @@ export class PodiumServer {
     this.chrome = options.chrome ?? null;
     this.token = options.token;
     this.audit = options.audit ?? new MemoryAuditLog();
+    this.transcriptReaders = options.transcriptReaders ?? {};
 
     // Relay source events (session snapshots + tool calls) to all WS clients.
     this.unsubscribes.push(this.source.subscribe((event) => this.broadcast(event)));
@@ -177,9 +184,15 @@ export class PodiumServer {
     }
 
     if (sub === "conversations" && request.method === "GET") {
-      if (session.transcriptPath == null) return error(409, "session not bound to a transcript yet");
-      const tree = await discoverConversationTree(session.transcriptPath);
-      return json({ ok: true, ...tree });
+      const reader = this.pickReader(session);
+      if (reader == null) return error(409, `no transcript reader for harness: ${session.harness}`);
+      try {
+        const tree = await reader.discoverTree(session);
+        return json({ ok: true, ...tree });
+      } catch (cause) {
+        if (cause instanceof TranscriptUnavailable) return error(409, cause.message);
+        throw cause;
+      }
     }
 
     if (sub === "transcript" && request.method === "GET") {
@@ -194,27 +207,34 @@ export class PodiumServer {
   }
 
   private async handleTranscript(session: SessionRecord, url: URL): Promise<Response> {
-    if (session.transcriptPath == null) return error(409, "session not bound to a transcript yet");
+    const reader = this.pickReader(session);
+    if (reader == null) return error(409, `no transcript reader for harness: ${session.harness}`);
 
-    let transcriptPath = session.transcriptPath;
-    const conversationId = url.searchParams.get("conversation");
-    const tree = await discoverConversationTree(session.transcriptPath);
+    const conversationId = url.searchParams.get("conversation") ?? session.sessionId;
+    let tree: ConversationTree;
+    try {
+      tree = await reader.discoverTree(session);
+    } catch (cause) {
+      if (cause instanceof TranscriptUnavailable) return error(409, cause.message);
+      throw cause;
+    }
+
     let conversation: ConversationRef = tree.root;
-    if (conversationId != null && conversationId !== tree.root.id) {
+    if (conversationId !== tree.root.id) {
       const child = tree.subAgents.find((c) => c.id === conversationId);
       if (child == null) return error(404, `unknown conversation: ${conversationId}`);
       conversation = child;
-      transcriptPath = child.transcriptPath;
     }
 
-    let text: string;
+    let result: { text: string; transcriptPath: string | null };
     try {
-      text = await readFile(transcriptPath, "utf8");
+      result = await reader.readConversation(session, conversation.id);
     } catch (cause) {
-      return error(404, `transcript not readable: ${(cause as Error).message}`);
+      if (cause instanceof TranscriptUnavailable) return error(409, cause.message);
+      throw cause;
     }
 
-    const document = parseTranscript(text);
+    const document = parseTranscript(result.text);
     const tailParam = url.searchParams.get("tail");
     let messages = document.messages;
     if (tailParam != null) {
@@ -225,13 +245,17 @@ export class PodiumServer {
 
     return json({
       ok: true,
-      conversation,
+      conversation: { ...conversation, transcriptPath: result.transcriptPath },
       sessionId: document.sessionId,
       cwd: document.cwd,
       isSubAgent: document.isSubAgent,
       skippedLines: document.skippedLines,
       messages,
     });
+  }
+
+  private pickReader(session: SessionRecord): TranscriptReader | null {
+    return this.transcriptReaders[session.harness] ?? null;
   }
 
   private async handleInput(session: SessionRecord, request: Request): Promise<Response> {

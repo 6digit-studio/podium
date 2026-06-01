@@ -41,6 +41,11 @@ export type ConversationKind = "root" | "subagent";
 /**
  * Identity + parentage of a single conversation (one transcript file). The thing
  * that makes sub-agents first-class: a conversation can point at its parent.
+ *
+ * `transcriptPath` is the on-disk JSONL path for file-based harnesses (Claude,
+ * Cursor) and a synthesized `db://<harness>/<id>` handle for DB-backed ones
+ * (OpenCode). The server's reader — not this field — decides how to resolve
+ * the path to actual transcript bytes.
  */
 export interface ConversationRef {
   /** Stable id: the sessionId for a root, the agentId for a sub-agent. */
@@ -50,8 +55,8 @@ export interface ConversationRef {
   rootSessionId: string;
   /** Parent conversation id; null for a root, the root id for a sub-agent. */
   parentId: string | null;
-  /** Absolute path to this conversation's JSONL. */
-  transcriptPath: string;
+  /** Absolute path to this conversation's JSONL, or a virtual handle for DB sources. */
+  transcriptPath: string | null;
 }
 
 export interface TranscriptDocument {
@@ -72,4 +77,31 @@ export interface TranscriptDocument {
 export interface ConversationTree {
   root: ConversationRef;
   subAgents: ConversationRef[];
+}
+
+/**
+ * The seam between Podium's API and harness-specific transcript storage.
+ * Each `SessionSource` (Claude Code, Cursor, OpenCode, …) has a matching
+ * `TranscriptReader` that knows how to:
+ *   1. enumerate the conversation tree (root + sub-agents) for a session, and
+ *   2. materialize one conversation's text for `GET /sessions/:id/transcript`.
+ *
+ * The reader is invoked by the API server; it never touches the network
+ * directly. Readers throw `TranscriptUnavailable` when the session has no
+ * usable transcript (no file, no DB row) — the server maps that to 409.
+ */
+export interface TranscriptReader {
+  discoverTree(session: import("../source/types.ts").SessionRecord): Promise<ConversationTree>;
+  readConversation(
+    session: import("../source/types.ts").SessionRecord,
+    conversationId: string,
+  ): Promise<{ text: string; transcriptPath: string | null }>;
+}
+
+/** Thrown by a TranscriptReader when the requested transcript is not available. */
+export class TranscriptUnavailable extends Error {
+  constructor(public readonly sessionId: string, message: string) {
+    super(message);
+    this.name = "TranscriptUnavailable";
+  }
 }

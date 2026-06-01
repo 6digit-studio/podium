@@ -64,7 +64,7 @@ describe("discoverConversationTree", () => {
         expect(child.kind).toBe("subagent");
         expect(child.parentId).toBe("root-1");
         expect(child.rootSessionId).toBe("root-1");
-        expect(child.transcriptPath.endsWith(`.jsonl`)).toBe(true);
+        expect(child.transcriptPath).toMatch(/\.jsonl$/);
       }
     } finally {
       await rm(dir, { recursive: true, force: true });
