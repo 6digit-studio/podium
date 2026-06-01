@@ -418,6 +418,8 @@ export class CursorSessionSource implements SessionSource {
     return {
       harness: "cursor",
       sessionId: acc.sessionId,
+      agentId: null, // cursor sessions have no sub-agent model
+      parentSessionId: null,
       cwd: acc.cwd,
       gitBranch: null,
       title: acc.title,

@@ -112,21 +112,37 @@ describe("JournalSessionSource ingestion", () => {
     );
   });
 
-  test("sub-agent (sidechain) entries fold into the parent and don't claim transcriptPath", async () => {
+  test("a sub-agent becomes a first-class record linked to its parent root", async () => {
     await withProjects(
       {
         "p/root.jsonl": entry({ type: "user", sessionId: "root", cwd: "/r", timestamp: new Date(T0).toISOString(), message: { role: "user", content: "spawn a subagent" } }) + "\n",
+        // Sub-agent files carry the PARENT's sessionId; the agentId is in the filename.
         "p/root/subagents/agent-aaa.jsonl": entry({ type: "assistant", sessionId: "root", isSidechain: true, timestamp: new Date(T0 + 100).toISOString(), message: { role: "assistant", content: [{ type: "tool_use", id: "st1", name: "Grep", input: { pattern: "foo" } }], stop_reason: "tool_use" } }) + "\n",
       },
       async (dir) => {
         const source = new JournalSessionSource({ projectsDir: dir, now: clock(T0 + 200) });
         await source.start();
-        const [s] = source.snapshot();
+        const records = source.snapshot();
         source.stop();
-        expect(s!.sessionId).toBe("root");
-        expect(s!.isSidechain).toBe(true); // saw sidechain activity
-        expect(s!.toolCallCount).toBe(1); // sub-agent tool folded into parent
-        expect(s!.transcriptPath).toBe(join(dir, "p/root.jsonl")); // NOT the agent file
+
+        const root = records.find((r) => r.sessionId === "root");
+        const sub = records.find((r) => r.sessionId === "aaa");
+
+        // The root is NOT a sidechain and does NOT absorb the sub-agent's tool.
+        expect(root).toBeDefined();
+        expect(root!.agentId).toBeNull();
+        expect(root!.parentSessionId).toBeNull();
+        expect(root!.isSidechain).toBe(false);
+        expect(root!.toolCallCount).toBe(0);
+        expect(root!.transcriptPath).toBe(join(dir, "p/root.jsonl"));
+
+        // The sub-agent is its own record, keyed by agentId, pointing at the root.
+        expect(sub).toBeDefined();
+        expect(sub!.agentId).toBe("aaa");
+        expect(sub!.parentSessionId).toBe("root");
+        expect(sub!.isSidechain).toBe(true);
+        expect(sub!.toolCallCount).toBe(1);
+        expect(sub!.transcriptPath).toBe(join(dir, "p/root/subagents/agent-aaa.jsonl"));
       },
     );
   });

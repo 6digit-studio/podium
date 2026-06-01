@@ -48,7 +48,9 @@ const TICK_INTERVAL = 5_000;
 const DIFF_MAX_LINES = 160;
 
 interface SessionAccumulator {
-  sessionId: string;
+  sessionId: string; // node identity: sessionId for a root, agentId for a sub-agent
+  agentId: string | null; // this conversation's own agentId if a sub-agent
+  parentSessionId: string | null; // parent/root sessionId if a sub-agent
   cwd: string;
   gitBranch: string | null;
   title: string | null;
@@ -258,14 +260,34 @@ export class JournalSessionSource implements SessionSource {
   }
 
   private applyEntry(entry: JournalEntry, filePath: string): void {
-    const sessionId = entry.sessionId ?? this.filePathToSession.get(filePath);
-    if (sessionId == null) return; // bookkeeping line before any session id seen
-    this.filePathToSession.set(filePath, sessionId);
+    // Sub-agent transcripts live at <root>/subagents/agent-<agentId>.jsonl and
+    // carry the PARENT's sessionId in every entry. We key them by their own
+    // agentId (from the filename) so a sub-agent becomes a first-class record
+    // with parentSessionId pointing at its root — rather than folding into the
+    // parent's accumulator (which also wrongly flipped the parent's isSidechain).
+    const fileBase = basename(filePath);
+    const subMatch = /^agent-(.+)\.jsonl$/.exec(fileBase);
 
-    const acc = this.getAcc(sessionId, entry);
-    // The root transcript file is named <sessionId>.jsonl; sub-agent files
-    // (agent-*.jsonl) carry the parent's sessionId but must NOT become its path.
-    if (acc.transcriptPath == null && basename(filePath) === `${sessionId}.jsonl`) {
+    let accKey: string | null = null;
+    let agentId: string | null = null;
+    let parentSessionId: string | null = null;
+    if (subMatch != null) {
+      agentId = subMatch[1] ?? null;
+      accKey = agentId;
+      parentSessionId = entry.sessionId ?? null;
+    } else {
+      accKey = entry.sessionId ?? this.filePathToSession.get(filePath) ?? null;
+    }
+    if (accKey == null) return; // bookkeeping line before any id seen
+    this.filePathToSession.set(filePath, accKey);
+
+    const acc = this.getAcc(accKey, entry, agentId, parentSessionId);
+    // Parentage can arrive after the first (bookkeeping) line — fill once known.
+    if (parentSessionId != null && acc.parentSessionId == null) {
+      acc.parentSessionId = parentSessionId;
+    }
+    // Root transcript is <sessionId>.jsonl; a sub-agent's own file is its path.
+    if (acc.transcriptPath == null && (subMatch != null || fileBase === `${accKey}.jsonl`)) {
       acc.transcriptPath = filePath;
     }
     const ts = entry.timestamp != null ? Date.parse(entry.timestamp) : acc.lastActivity;
@@ -368,11 +390,18 @@ export class JournalSessionSource implements SessionSource {
     return null;
   }
 
-  private getAcc(sessionId: string, entry: JournalEntry): SessionAccumulator {
-    let acc = this.sessions.get(sessionId);
+  private getAcc(
+    key: string,
+    entry: JournalEntry,
+    agentId: string | null = null,
+    parentSessionId: string | null = null,
+  ): SessionAccumulator {
+    let acc = this.sessions.get(key);
     if (acc == null) {
       acc = {
-        sessionId,
+        sessionId: key, // node identity: sessionId for a root, agentId for a sub-agent
+        agentId,
+        parentSessionId,
         cwd: entry.cwd ?? "",
         gitBranch: entry.gitBranch ?? null,
         title: null,
@@ -381,14 +410,15 @@ export class JournalSessionSource implements SessionSource {
         lastStopReason: null,
         lastText: null,
         lastPrompt: null,
-        isSidechain: entry.isSidechain ?? false,
+        // A sub-agent IS a sidechain even before an isSidechain entry lands.
+        isSidechain: entry.isSidechain ?? agentId != null,
         turnCount: 0,
         toolCallCount: 0,
         latestTool: null,
         outstandingTools: new Map(),
         transcriptPath: null,
       };
-      this.sessions.set(sessionId, acc);
+      this.sessions.set(key, acc);
     }
     return acc;
   }
@@ -398,6 +428,8 @@ export class JournalSessionSource implements SessionSource {
     return {
       harness: "claude-code",
       sessionId: acc.sessionId,
+      agentId: acc.agentId,
+      parentSessionId: acc.parentSessionId,
       cwd: acc.cwd,
       gitBranch: acc.gitBranch,
       title: acc.title,

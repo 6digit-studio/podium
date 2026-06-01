@@ -20,7 +20,13 @@ export type SessionStatus =
 export interface SessionRecord {
   /** Which agent harness produced this session. Load-bearing once multiple adapters fan in. */
   harness: HarnessId;
+  /** Node identity: the sessionId for a root, the agentId for a sub-agent. */
   sessionId: string;
+  /** This record's own agentId if it is a sub-agent transcript; null for a root. */
+  agentId: string | null;
+  /** Parent/root sessionId if this is a sub-agent; null for a root. Lets a
+   *  consumer reconstruct the spawn tree (root ← sub-agents). */
+  parentSessionId: string | null;
   cwd: string;
   gitBranch: string | null;
   /** From an `ai-title` entry, if seen. */

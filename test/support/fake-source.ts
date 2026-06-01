@@ -39,6 +39,8 @@ export function sessionRecord(sessionId: string, overrides: Partial<SessionRecor
   return {
     harness: "claude-code",
     sessionId,
+    agentId: null,
+    parentSessionId: null,
     cwd: "/repo",
     gitBranch: "main",
     title: null,
