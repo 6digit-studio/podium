@@ -15,7 +15,14 @@ export type {
 } from "./source/types.ts";
 export { JournalSessionSource, type JournalSessionSourceOptions } from "./source/journal.ts";
 export { CursorSessionSource, decodeCursorProjectCwd, type CursorSessionSourceOptions } from "./source/cursor.ts";
+export { OpencodeSessionSource, type OpencodeSessionSourceOptions } from "./source/opencode.ts";
 export { CompositeSessionSource } from "./source/composite.ts";
+export {
+  defaultSessionSources,
+  defaultOpencodeDbPath,
+  type DefaultSourcesOptions,
+  type MountedSource,
+} from "./source/defaults.ts";
 export type {
   Activity,
   ChromeContract,

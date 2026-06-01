@@ -11,28 +11,29 @@
 
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { homedir } from "node:os";
 import type { ChromeContract } from "./contract/types.ts";
 import { MockChromeContract } from "./contract/mock.ts";
-import { CompositeSessionSource, CursorSessionSource, JournalSessionSource, OpencodeSessionSource, type SessionSource } from "./source/index.ts";
+import { CompositeSessionSource, defaultOpencodeDbPath, defaultSessionSources } from "./source/index.ts";
+import type { TranscriptReader } from "./transcript/index.ts";
 import { FileTranscriptReader, OpencodeTranscriptReader } from "./transcript/index.ts";
 import { mintToken, PodiumServer } from "./api/index.ts";
 
-const opencodeDbPath = join(homedir(), ".local", "share", "opencode", "opencode.db");
-const sourceLabels: string[] = ["Claude Code", "Cursor"];
-const sources: SessionSource[] = [new JournalSessionSource(), new CursorSessionSource()];
-const transcriptReaders: Record<string, FileTranscriptReader | OpencodeTranscriptReader> = {
+const mounted = defaultSessionSources();
+const sourceLabels = mounted.map((m) => m.label);
+const source = new CompositeSessionSource(mounted.map((m) => m.source));
+
+// Transcript readers: file-backed for the on-disk harnesses; DB-backed for
+// OpenCode when its DB is present (mirrors which sources got mounted).
+const transcriptReaders: Partial<Record<string, TranscriptReader>> = {
   "claude-code": new FileTranscriptReader(),
   cursor: new FileTranscriptReader(),
 };
+const opencodeDbPath = defaultOpencodeDbPath();
 if (existsSync(opencodeDbPath)) {
-  sources.push(new OpencodeSessionSource({ dbPath: opencodeDbPath }));
-  transcriptReaders.opencode = new OpencodeTranscriptReader({ db: new Database(opencodeDbPath, { readonly: true }) });
-  sourceLabels.push("OpenCode");
+  transcriptReaders.opencode = new OpencodeTranscriptReader({
+    db: new Database(opencodeDbPath, { readonly: true }),
+  });
 }
-
-const source = new CompositeSessionSource(sources);
 await source.start();
 
 let chrome: ChromeContract | undefined;

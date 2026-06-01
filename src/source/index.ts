@@ -10,3 +10,9 @@ export { JournalSessionSource, type JournalSessionSourceOptions } from "./journa
 export { CursorSessionSource, decodeCursorProjectCwd, type CursorSessionSourceOptions } from "./cursor.ts";
 export { OpencodeSessionSource, type OpencodeSessionSourceOptions } from "./opencode.ts";
 export { CompositeSessionSource } from "./composite.ts";
+export {
+  defaultSessionSources,
+  defaultOpencodeDbPath,
+  type DefaultSourcesOptions,
+  type MountedSource,
+} from "./defaults.ts";
