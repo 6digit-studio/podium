@@ -9,22 +9,29 @@
 // The minted token is printed once at startup — orchestrators present it as
 // `Authorization: Bearer <token>` (or `?token=` for the WS stream).
 
+import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { homedir } from "node:os";
 import type { ChromeContract } from "./contract/types.ts";
 import { MockChromeContract } from "./contract/mock.ts";
-import { CompositeSessionSource, CursorSessionSource, JournalSessionSource } from "./source/index.ts";
-import { FileTranscriptReader } from "./transcript/index.ts";
+import { CompositeSessionSource, CursorSessionSource, JournalSessionSource, OpencodeSessionSource, type SessionSource } from "./source/index.ts";
+import { FileTranscriptReader, OpencodeTranscriptReader } from "./transcript/index.ts";
 import { mintToken, PodiumServer } from "./api/index.ts";
 
-const source = new CompositeSessionSource([
-  new JournalSessionSource(),
-  new CursorSessionSource(),
-]);
-await source.start();
-
-const transcriptReaders = {
+const opencodeDbPath = join(homedir(), ".local", "share", "opencode", "opencode.db");
+const sources: SessionSource[] = [new JournalSessionSource(), new CursorSessionSource()];
+const transcriptReaders: Record<string, FileTranscriptReader | OpencodeTranscriptReader> = {
   "claude-code": new FileTranscriptReader(),
   cursor: new FileTranscriptReader(),
 };
+if (existsSync(opencodeDbPath)) {
+  sources.push(new OpencodeSessionSource({ dbPath: opencodeDbPath }));
+  transcriptReaders.opencode = new OpencodeTranscriptReader({ db: new Database(opencodeDbPath, { readonly: true }) });
+}
+
+const source = new CompositeSessionSource(sources);
+await source.start();
 
 let chrome: ChromeContract | undefined;
 if (process.env.PODIUM_MOCK === "1") {

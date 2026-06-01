@@ -8,4 +8,5 @@ export type {
 } from "./types.ts";
 export { JournalSessionSource, type JournalSessionSourceOptions } from "./journal.ts";
 export { CursorSessionSource, decodeCursorProjectCwd, type CursorSessionSourceOptions } from "./cursor.ts";
+export { OpencodeSessionSource, type OpencodeSessionSourceOptions } from "./opencode.ts";
 export { CompositeSessionSource } from "./composite.ts";
