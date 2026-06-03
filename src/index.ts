@@ -13,6 +13,7 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import type { ChromeContract } from "./contract/types.ts";
 import { MockChromeContract } from "./contract/mock.ts";
+import { UnixSocketChromeContract } from "./contract/socket.ts";
 import { CompositeSessionSource, defaultOpencodeDbPath, defaultSessionSources } from "./source/index.ts";
 import type { TranscriptReader } from "./transcript/index.ts";
 import { FileTranscriptReader, OpencodeTranscriptReader } from "./transcript/index.ts";
@@ -37,6 +38,7 @@ if (existsSync(opencodeDbPath)) {
 await source.start();
 
 let chrome: ChromeContract | undefined;
+const supacodeSocketPath = process.env.SUPACODE_SOCKET_PATH;
 if (process.env.PODIUM_MOCK === "1") {
   console.error("[podium] PODIUM_MOCK=1 — attaching a mock chrome for cue testing");
   // A mock surface bound to the first real session, so POST input resolves.
@@ -59,6 +61,13 @@ if (process.env.PODIUM_MOCK === "1") {
         ]
       : [],
   );
+} else if (supacodeSocketPath != null && supacodeSocketPath !== "") {
+  // The REAL chrome: connect to supacode's Unix socket. Lights up live
+  // presence (via the `sessions` query, polled today) and cueing. The socket
+  // path is in every supacode terminal's $SUPACODE_SOCKET_PATH; it's also at
+  // /tmp/supacode-<uid>/pid-<pid>.
+  console.error(`[podium] attaching supacode chrome at ${supacodeSocketPath}`);
+  chrome = new UnixSocketChromeContract({ socketPath: supacodeSocketPath });
 }
 
 const token = mintToken();
