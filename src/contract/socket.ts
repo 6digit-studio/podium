@@ -1,16 +1,21 @@
 // The real ChromeContract over supacode's Unix domain socket.
 //
 // Wire framing (docs/supacode-contract.md): one message per connection — connect,
-// write one JSON payload, half-close the write side (FIN), read one JSON response
-// until the server closes. node:net's `socket.end(data)` is exactly that: it
-// flushes the write then half-closes, leaving the readable side open for the reply.
+// write one JSON payload, half-close the write side (FIN) so supacode's read loop
+// sees EOF and processes the request, then read one JSON response until close.
+//
+// IMPORTANT — we use Bun's native `Bun.connect({unix})`, NOT node:net. Bun's
+// node:net compatibility shim does NOT deliver a write/FIN over a Unix domain
+// socket (the server reads zero bytes, then EOF, and closes without replying —
+// verified: identical script works under real node, fails under Bun). Bun.connect
+// + `socket.shutdown()` (the half-close) is the working path. `socket.end()` has
+// the same delivery bug. See test/contract/socket.test.ts for the regression pin.
 //
 // NOTE: Layer 1 does not yet define a *push* channel for live events, so
 // `subscribe` here polls `listSessions` and emits presence deltas (a fine v1 per
 // DESIGN.md). Real liveness/sign-of-life needs the chrome push channel and will
 // replace the poller once it lands — until then liveness is mock-only.
 
-import { createConnection } from "node:net";
 import type { ChromeContract, ContractEvent, Session, SendInputArgs } from "./types.ts";
 import {
   parseSessionsResponse,
@@ -28,41 +33,56 @@ export function requestOnce(
   timeoutMs = DEFAULT_TIMEOUT_MS,
 ): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const socket = createConnection({ path: socketPath });
-    const chunks: Buffer[] = [];
+    const chunks: Uint8Array[] = [];
     let settled = false;
+    let timer: ReturnType<typeof setTimeout>;
 
-    const fail = (error: Error) => {
+    const finish = (action: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      socket.destroy();
-      reject(error);
+      action();
     };
 
-    const timer = setTimeout(
-      () => fail(new Error(`chrome socket timeout after ${timeoutMs}ms`)),
+    timer = setTimeout(
+      () => finish(() => reject(new Error(`chrome socket timeout after ${timeoutMs}ms`))),
       timeoutMs,
     );
 
-    socket.on("connect", () => socket.end(JSON.stringify(payload)));
-    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
-    socket.on("error", fail);
-    socket.on("close", () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      const text = Buffer.concat(chunks).toString("utf8").trim();
-      if (text === "") {
-        reject(new Error("empty response from chrome socket"));
-        return;
-      }
-      try {
-        resolve(JSON.parse(text));
-      } catch {
-        reject(new Error(`invalid JSON from chrome: ${text.slice(0, 200)}`));
-      }
-    });
+    Bun.connect({
+      unix: socketPath,
+      socket: {
+        open(socket) {
+          socket.write(JSON.stringify(payload));
+          // Half-close the write side (SHUT_WR) so the server reads EOF and
+          // processes the request, while our read side stays open for the reply.
+          socket.shutdown();
+        },
+        data(_socket, bytes) {
+          chunks.push(bytes);
+        },
+        close() {
+          finish(() => {
+            const text = Buffer.concat(chunks).toString("utf8").trim();
+            if (text === "") {
+              reject(new Error("empty response from chrome socket"));
+              return;
+            }
+            try {
+              resolve(JSON.parse(text));
+            } catch {
+              reject(new Error(`invalid JSON from chrome: ${text.slice(0, 200)}`));
+            }
+          });
+        },
+        error(_socket, error) {
+          finish(() => reject(error));
+        },
+        connectError(_socket, error) {
+          finish(() => reject(error));
+        },
+      },
+    }).catch((error: unknown) => finish(() => reject(error as Error)));
   });
 }
 
