@@ -102,10 +102,15 @@ export class UnixSocketChromeContract implements ChromeContract {
   }
 
   async sendInput(args: SendInputArgs): Promise<void> {
+    // A `sendInput` query (not a deeplink command): supacode's command path
+    // drops sibling params, but query params are forwarded — so surfaceID/text/
+    // submit ride as query fields. supacode resolves the surface and injects at
+    // the socket boundary, skipping the interactive confirmation dialog.
     const response = (await requestOnce(
       this.socketPath,
       {
-        deeplink: `supacode://session/${args.surfaceID}/input`,
+        query: "sendInput",
+        surfaceID: args.surfaceID,
         text: args.text,
         submit: args.submit ? "1" : "0",
       },

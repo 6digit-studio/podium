@@ -13,6 +13,7 @@
   "scripts": {
     "start": "bun run src/index.ts",
     "dev": "bun --watch run src/index.ts",
+    "tail": "bun run src/cli/tail.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },

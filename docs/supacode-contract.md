@@ -82,15 +82,19 @@ emits these shapes; when supacode lands them, swap the mock for the real socket.
 ```
 (Remember: all values are strings — `hasUnseen` is `"1"`/`"0"`.)
 
-### `sendInput` command (new)
-A `supacode://` deeplink (exact verb TBD when Layer 1 is built) that routes to
-supacode's existing `focusSurface(…, input)` → `focusAndInsertText(input + "\r")`.
-Shape Podium will target:
-```json
-{ "deeplink": "supacode://session/<surfaceID>/input",
-  "text": "yes, ship it", "submit": "1" }
+### `sendInput` query (built)
+A **query**, not a deeplink command — supacode's command path drops sibling
+params, but query params are forwarded, so `surfaceID` / `text` / `submit` ride as
+query fields. supacode resolves the surface (by `surfaceID` alone), focuses it,
+and injects `text` (+ `\r` when `submit != "0"`) at the socket boundary, **skipping
+the interactive confirmation dialog** a remote orchestrator can't answer. Response
+is the command envelope `{ ok, error? }`.
+```jsonc
+// request:  { "query": "sendInput", "surfaceID": "<uuid>",
+//             "text": "yes, ship it", "submit": "1" }   // submit "0" → no Enter
+// response: { "ok": true }   // or { "ok": false, "error": "Surface not found: …" }
 ```
-supacode owns bracketed-paste + readiness gating; Podium just relays.
+The opt-in integration toggle (not a per-prompt modal) is the security boundary.
 
 ### Liveness / sign-of-life (new — event stream)
 
