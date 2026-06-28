@@ -17,3 +17,4 @@ export {
 } from "./wire.ts";
 export { MockChromeContract } from "./mock.ts";
 export { requestOnce, UnixSocketChromeContract, type UnixSocketOptions } from "./socket.ts";
+export { discoverSupacodeSocket } from "./discover.ts";

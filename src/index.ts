@@ -14,6 +14,7 @@ import { existsSync } from "node:fs";
 import type { ChromeContract } from "./contract/types.ts";
 import { MockChromeContract } from "./contract/mock.ts";
 import { UnixSocketChromeContract } from "./contract/socket.ts";
+import { discoverSupacodeSocket } from "./contract/discover.ts";
 import { CompositeSessionSource, defaultOpencodeDbPath, defaultSessionSources } from "./source/index.ts";
 import type { TranscriptReader } from "./transcript/index.ts";
 import { FileTranscriptReader, OpencodeTranscriptReader } from "./transcript/index.ts";
@@ -38,7 +39,7 @@ if (existsSync(opencodeDbPath)) {
 await source.start();
 
 let chrome: ChromeContract | undefined;
-const supacodeSocketPath = process.env.SUPACODE_SOCKET_PATH;
+const supacodeSocketPath = discoverSupacodeSocket();
 if (process.env.PODIUM_MOCK === "1") {
   console.error("[podium] PODIUM_MOCK=1 — attaching a mock chrome for cue testing");
   // A mock surface bound to the first real session, so POST input resolves.

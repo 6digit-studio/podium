@@ -46,5 +46,6 @@ export { mintToken } from "./api/auth.ts";
 export { MemoryAuditLog, type AuditEntry, type AuditSink } from "./api/audit.ts";
 export { MockChromeContract } from "./contract/mock.ts";
 export { UnixSocketChromeContract, type UnixSocketOptions } from "./contract/socket.ts";
+export { discoverSupacodeSocket } from "./contract/discover.ts";
 export { parseTranscript, TranscriptTail } from "./transcript/reader.ts";
 export { discoverConversationTree } from "./transcript/conversations.ts";
