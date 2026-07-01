@@ -7,7 +7,7 @@
  * Canonical agent harness id. Aligns with prose's `SourceType` vocabulary so
  * read adapters, the API, and (later) the chrome wire stay consistent.
  */
-export type HarnessId = "claude-code" | "codex" | "opencode" | "cursor" | "antigravity";
+export type HarnessId = "claude-code" | "codex" | "opencode" | "cursor" | "antigravity" | "pi";
 
 /** Derived liveness/attention status for a session. */
 export type SessionStatus =
@@ -15,6 +15,19 @@ export type SessionStatus =
   | "working" // recent activity, no outstanding human gate
   | "idle" // no recent activity, process may still be alive
   | "stale"; // no activity for a long while
+
+/**
+ * How a session PARTICIPATES in the surfaces Podium feeds. This is CURATION, not
+ * security — the hard never-leak boundary is a separate concern (a stream's cwd
+ * allow-list). Assigned by the ParticipationSource decorator, read by every consumer.
+ *
+ * - `main` — human-facing work. Shown on surfaces, feeds the beat stream. (default)
+ * - `backplane` — agent/muse coordination (e.g. Victoria). Hidden from display
+ *   surfaces AND the beat stream; visible only in a dedicated backplane view.
+ * - `test` — throwaway/testing traffic. Suppressed like backplane.
+ * - `hidden` — fully off.
+ */
+export type SessionRole = "main" | "backplane" | "test" | "hidden";
 
 /** Aggregated, UI-facing view of one session (what a dashboard renders). */
 export interface SessionRecord {
@@ -51,6 +64,10 @@ export interface SessionRecord {
   turnCount: number;
   /** Absolute path to the root transcript JSONL (for transcript / conversation-tree reads). */
   transcriptPath: string | null;
+  /** Participation role — how this session shows up on surfaces. Stamped by the
+   *  ParticipationSource decorator; absent upstream of it. Consumers treat a missing
+   *  value as `"main"`. */
+  role?: SessionRole;
 }
 
 /**

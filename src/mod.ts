@@ -8,18 +8,26 @@ export * from "./client/index.ts";
 export type {
   HarnessId,
   SessionRecord,
+  SessionRole,
   SessionSource,
   SessionStatus,
   SourceEvent,
   ToolEvent,
 } from "./source/types.ts";
+export {
+  ParticipationSource,
+  type ParticipationOptions,
+  type ParticipationRule,
+} from "./source/participation.ts";
 export { JournalSessionSource, type JournalSessionSourceOptions } from "./source/journal.ts";
 export { CursorSessionSource, decodeCursorProjectCwd, type CursorSessionSourceOptions } from "./source/cursor.ts";
 export { OpencodeSessionSource, type OpencodeSessionSourceOptions } from "./source/opencode.ts";
+export { PiSessionSource, type PiSessionSourceOptions } from "./source/pi.ts";
 export { CompositeSessionSource } from "./source/composite.ts";
 export {
   defaultSessionSources,
   defaultOpencodeDbPath,
+  defaultPiSessionsDir,
   type DefaultSourcesOptions,
   type MountedSource,
 } from "./source/defaults.ts";
