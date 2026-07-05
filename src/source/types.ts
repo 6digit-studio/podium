@@ -26,8 +26,12 @@ export type SessionStatus =
  *   surfaces AND the beat stream; visible only in a dedicated backplane view.
  * - `test` — throwaway/testing traffic. Suppressed like backplane.
  * - `hidden` — fully off.
+ * - `arbiter` — THE session-multiplexer between Lars and the team (one at a time).
+ *   Marked at runtime via ParticipationSource.setRole(); that override dies with the
+ *   process, so the durable source of truth for WHICH zmx session is the arbiter is
+ *   cordial-side (~/.6digit-cordial/arbiter.json — Cordial keeps, Podium marks).
  */
-export type SessionRole = "main" | "backplane" | "test" | "hidden";
+export type SessionRole = "main" | "backplane" | "test" | "hidden" | "arbiter";
 
 /** Aggregated, UI-facing view of one session (what a dashboard renders). */
 export interface SessionRecord {
