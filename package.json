@@ -8,7 +8,8 @@
   "exports": {
     ".": "./src/mod.ts",
     "./client": "./src/client/index.ts",
-    "./source/types": "./src/source/types.ts"
+    "./source/types": "./src/source/types.ts",
+    "./source/journal": "./src/source/journal.ts"
   },
   "scripts": {
     "start": "bun run src/index.ts",
