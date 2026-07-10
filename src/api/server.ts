@@ -20,7 +20,8 @@
 //   GET  /sessions/:id/conversations          → conversation tree (root + sub-agents)
 //   GET  /sessions/:id/transcript?tail=N&conversation=ID
 //   POST /sessions/:id/input  { text, submit } → cue the session (needs a chrome)
-//   POST /transitions  { sessionId, event, ts } → authoritative turn-end ingest (Stop hook)
+//   POST /transitions  { sessionId, event, ts } → hook ingest: event "stop" (turn ended)
+//                                                  or "beat" (alive/churning; feeds death detection)
 //   WS   /events                              → snapshot on connect, then deltas
 
 import type { Server, ServerWebSocket } from "bun";
@@ -358,7 +359,7 @@ export class PodiumServer {
     if (body == null || typeof body !== "object") return error(400, "body must be an object");
     const { sessionId, event, ts } = body as { sessionId?: unknown; event?: unknown; ts?: unknown };
     if (typeof sessionId !== "string" || sessionId === "") return error(400, "sessionId (non-empty string) is required");
-    if (event !== "stop") return error(400, 'event must be "stop"');
+    if (event !== "stop" && event !== "beat") return error(400, 'event must be "stop" or "beat"');
     // ts is advisory — a missing/garbage clock from a dumb hook must not reject the
     // signal, so fall back to server-now. (The hook sends epoch ms.)
     const at = typeof ts === "number" && Number.isFinite(ts) && ts > 0 ? ts : Date.now();

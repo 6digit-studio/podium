@@ -96,7 +96,13 @@ export interface ToolEvent {
  */
 export type SessionTransition = {
   sessionId: string;
-  event: "stop"; // room to grow (e.g. "start") without a wire change
+  /**
+   * - "stop" — a Stop hook: the turn ended cleanly (ingested).
+   * - "beat" — a PostToolUse hook: the session is alive and churning (ingested).
+   * - "dead" — EMITTED by the death detector when a beating session goes silent
+   *   without a clean stop (crashed/hung). Never ingested.
+   */
+  event: "stop" | "beat" | "dead";
   ts: number; // epoch ms the transition happened
 };
 
