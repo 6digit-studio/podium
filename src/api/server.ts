@@ -6,12 +6,16 @@
 // behavior today); attach a chrome and cueing lights up via the sessionId↔
 // surfaceID binding the chrome provides. No chrome change is needed for reads.
 //
-// Security posture (v1): binds 127.0.0.1 only; bearer token on every request
-// (incl. the WS upgrade); POST input is privileged and fully audited.
+// Security posture: binds 127.0.0.1 only. Auth is a bearer token on every request
+// (incl. the WS upgrade) — UNLESS no token is configured, in which case Podium serves
+// unauthenticated. That is a deliberate localhost-trusted mode: the read model is
+// shared infra for local orchestrators (Cordial, the narrator, the arbiter), there is
+// no untrusted consumer on the loopback, and the token only ever secured the channel,
+// not a trust boundary. POST input is privileged and fully audited regardless.
 //
 // Routes:
 //   GET  /health                              → liveness (unauthenticated)
-//   GET  /sessions                            → live sessions (from the source)
+//   GET  /sessions[?repo=<cwd>][?role=<role>] → live sessions (from the source), lensable
 //   GET  /sessions/:id                        → one session (by sessionId)
 //   GET  /sessions/:id/conversations          → conversation tree (root + sub-agents)
 //   GET  /sessions/:id/transcript?tail=N&conversation=ID
@@ -31,8 +35,11 @@ export interface PodiumServerOptions {
   source: SessionSource;
   /** Optional chrome — required only for cueing (POST input). */
   chrome?: ChromeContract;
-  /** The bearer token clients must present. */
-  token: string;
+  /**
+   * The bearer token clients must present. Omit (or pass "") to serve
+   * UNAUTHENTICATED — a deliberate localhost-trusted mode for shared local infra.
+   */
+  token?: string;
   audit?: AuditSink;
   hostname?: string;
   /** 0 = pick a free port (handy for tests). */
@@ -71,6 +78,28 @@ function error(status: number, message: string): Response {
   return json({ ok: false, error: message }, status);
 }
 
+/**
+ * Lens a session list by the query params of a /sessions request. Both filters are
+ * repeatable (OR within a filter, AND across filters):
+ *   ?repo=/a/b            → sessions whose cwd is /a/b or nested under it
+ *   ?repo=/a&repo=/c      → cwd under /a OR /c
+ *   ?role=main            → sessions stamped with that participation role
+ * No params → the raw list, untouched. This is the mechanism; the policy (which repo
+ * or role a given surface wants) lives in the consumer.
+ */
+function filterSessions(sessions: SessionRecord[], url: URL): SessionRecord[] {
+  const repos = url.searchParams.getAll("repo").filter((r) => r !== "");
+  const roles = url.searchParams.getAll("role").filter((r) => r !== "");
+  let out = sessions;
+  if (repos.length > 0) {
+    out = out.filter((s) => repos.some((r) => s.cwd === r || s.cwd.startsWith(r.endsWith("/") ? r : r + "/")));
+  }
+  if (roles.length > 0) {
+    out = out.filter((s) => s.role != null && roles.includes(s.role));
+  }
+  return out;
+}
+
 export class PodiumServer {
   private readonly source: SessionSource;
   private readonly chrome: ChromeContract | null;
@@ -84,7 +113,7 @@ export class PodiumServer {
   constructor(options: PodiumServerOptions) {
     this.source = options.source;
     this.chrome = options.chrome ?? null;
-    this.token = options.token;
+    this.token = options.token ?? ""; // "" = unauthenticated (localhost-trusted mode)
     this.audit = options.audit ?? new MemoryAuditLog();
     this.transcriptReaders = options.transcriptReaders ?? {};
 
@@ -150,7 +179,9 @@ export class PodiumServer {
       return json({ ok: true });
     }
 
-    if (!tokenMatches(this.token, extractToken(request))) {
+    // Unauthenticated mode: no token configured → skip the check entirely (localhost-
+    // trusted). Otherwise every non-/health request (incl. the WS upgrade) must match.
+    if (this.token !== "" && !tokenMatches(this.token, extractToken(request))) {
       return error(401, "unauthorized");
     }
 
@@ -169,7 +200,11 @@ export class PodiumServer {
   private async handleSessions(request: Request, url: URL, rest: string[]): Promise<Response> {
     if (rest.length === 0) {
       if (request.method !== "GET") return error(405, "method not allowed");
-      return json({ ok: true, sessions: this.source.snapshot() });
+      // The reusable LENS MECHANISM: consumers express a view as a query. Podium serves
+      // the raw model by default (no params); a consumer that wants to lens — hide a
+      // backplane repo, show only one repo — passes ?repo= / ?role= rather than baking
+      // bespoke filtering server-side. Policy stays in the consumer; the how lives here.
+      return json({ ok: true, sessions: filterSessions(this.source.snapshot(), url) });
     }
 
     const id = rest[0]!;
