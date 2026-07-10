@@ -11,6 +11,7 @@ export type {
   SessionRole,
   SessionSource,
   SessionStatus,
+  SessionTransition,
   SourceEvent,
   ToolEvent,
 } from "./source/types.ts";
@@ -24,6 +25,7 @@ export { CursorSessionSource, decodeCursorProjectCwd, type CursorSessionSourceOp
 export { OpencodeSessionSource, type OpencodeSessionSourceOptions } from "./source/opencode.ts";
 export { PiSessionSource, type PiSessionSourceOptions } from "./source/pi.ts";
 export { CompositeSessionSource } from "./source/composite.ts";
+export { AuthoritativeStatusSource } from "./source/authoritative-status.ts";
 export {
   defaultSessionSources,
   defaultOpencodeDbPath,

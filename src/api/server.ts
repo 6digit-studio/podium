@@ -20,11 +20,12 @@
 //   GET  /sessions/:id/conversations          → conversation tree (root + sub-agents)
 //   GET  /sessions/:id/transcript?tail=N&conversation=ID
 //   POST /sessions/:id/input  { text, submit } → cue the session (needs a chrome)
+//   POST /transitions  { sessionId, event, ts } → authoritative turn-end ingest (Stop hook)
 //   WS   /events                              → snapshot on connect, then deltas
 
 import type { Server, ServerWebSocket } from "bun";
 import type { ChromeContract, ContractEvent } from "../contract/types.ts";
-import type { HarnessId, SessionRecord, SessionSource, SourceEvent } from "../source/types.ts";
+import type { HarnessId, SessionRecord, SessionSource, SessionTransition, SourceEvent } from "../source/types.ts";
 import { parseTranscript } from "../transcript/reader.ts";
 import { TranscriptUnavailable, type ConversationRef, type ConversationTree, type TranscriptReader } from "../transcript/types.ts";
 import { extractToken, tokenMatches } from "./auth.ts";
@@ -41,6 +42,12 @@ export interface PodiumServerOptions {
    */
   token?: string;
   audit?: AuditSink;
+  /**
+   * Sink for authoritative session transitions POSTed to /transitions (a Claude
+   * Code Stop hook). Wired to the AuthoritativeStatusSource decorator, which flips
+   * the session's status and re-emits. Omit → /transitions returns 501.
+   */
+  onTransition?: (transition: SessionTransition) => void;
   hostname?: string;
   /** 0 = pick a free port (handy for tests). */
   port?: number;
@@ -105,6 +112,7 @@ export class PodiumServer {
   private readonly chrome: ChromeContract | null;
   private readonly token: string;
   private readonly audit: AuditSink;
+  private readonly onTransition: ((transition: SessionTransition) => void) | null;
   private readonly transcriptReaders: Partial<Record<HarnessId, TranscriptReader>>;
   private readonly clients = new Set<ServerWebSocket<SocketData>>();
   private readonly server: Server<SocketData>;
@@ -115,6 +123,7 @@ export class PodiumServer {
     this.chrome = options.chrome ?? null;
     this.token = options.token ?? ""; // "" = unauthenticated (localhost-trusted mode)
     this.audit = options.audit ?? new MemoryAuditLog();
+    this.onTransition = options.onTransition ?? null;
     this.transcriptReaders = options.transcriptReaders ?? {};
 
     // Relay source events (session snapshots + tool calls) to all WS clients.
@@ -188,6 +197,13 @@ export class PodiumServer {
     if (path === "/events") {
       const upgraded = server.upgrade(request, { data: { authed: true } });
       return upgraded ? undefined : error(500, "websocket upgrade failed");
+    }
+
+    // Authoritative transition ingest — a Claude Code Stop hook POSTs a bare
+    // {sessionId, event:"stop", ts} here. The hook stays dumb; the decorator flips
+    // status + re-emits, and consumers (the Arbiter-wake monitor) hear the event.
+    if (path === "/transitions" && request.method === "POST") {
+      return this.handleTransition(request);
     }
 
     const segments = path.split("/").filter((s) => s !== "");
@@ -326,6 +342,27 @@ export class PodiumServer {
       return error(502, `sendInput failed: ${message}`);
     }
     this.audit.record({ at, surfaceID: surface.surfaceID, text, submit: doSubmit, ok: true });
+    return json({ ok: true });
+  }
+
+  private async handleTransition(request: Request): Promise<Response> {
+    if (this.onTransition == null) {
+      return error(501, "transition ingest not wired (no AuthoritativeStatusSource)");
+    }
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return error(400, "body must be JSON");
+    }
+    if (body == null || typeof body !== "object") return error(400, "body must be an object");
+    const { sessionId, event, ts } = body as { sessionId?: unknown; event?: unknown; ts?: unknown };
+    if (typeof sessionId !== "string" || sessionId === "") return error(400, "sessionId (non-empty string) is required");
+    if (event !== "stop") return error(400, 'event must be "stop"');
+    // ts is advisory — a missing/garbage clock from a dumb hook must not reject the
+    // signal, so fall back to server-now. (The hook sends epoch ms.)
+    const at = typeof ts === "number" && Number.isFinite(ts) && ts > 0 ? ts : Date.now();
+    this.onTransition({ sessionId, event, ts: at });
     return json({ ok: true });
   }
 

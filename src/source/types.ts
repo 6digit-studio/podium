@@ -88,10 +88,23 @@ export interface ToolEvent {
   newText?: string | null;
 }
 
-/** Events a source pushes: a fresh full snapshot, or a live tool call. */
+/**
+ * An AUTHORITATIVE session transition, ingested from outside the disk projection
+ * (a Claude Code Stop hook POSTing to Podium). The hook stays DUMB — it reports
+ * only that a turn ended, with no content and no judgment. Classification (done vs
+ * a prose question vs paused) and gating (is this surprising?) stay with the reader.
+ */
+export type SessionTransition = {
+  sessionId: string;
+  event: "stop"; // room to grow (e.g. "start") without a wire change
+  ts: number; // epoch ms the transition happened
+};
+
+/** Events a source pushes: a fresh snapshot, a live tool call, or a transition. */
 export type SourceEvent =
   | { kind: "sessions"; sessions: SessionRecord[] }
-  | { kind: "tool"; tool: ToolEvent };
+  | { kind: "tool"; tool: ToolEvent }
+  | { kind: "transition"; transition: SessionTransition };
 
 /** What Podium reads sessions from. A chrome may later enrich/extend this. */
 export interface SessionSource {

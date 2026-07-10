@@ -97,16 +97,15 @@ export class ParticipationSource implements SessionSource {
         listener({ kind: "sessions", sessions: stamped });
         return;
       }
-      // A ToolEvent carries only sessionId — resolve the owning session's role from the
-      // current (unstamped) snapshot, same lookup FilteringSessionSource uses for cwd.
-      // Fail CLOSED: an unknown session's events are dropped when a lens is active.
+      // A tool/transition event carries only a sessionId — resolve the owning session's
+      // role from the current (unstamped) snapshot, same lookup FilteringSessionSource
+      // uses for cwd. Fail CLOSED: an unknown session's events drop when a lens is active.
       if (this.visibleRoles == null) {
         listener(event);
         return;
       }
-      const owner = this.inner
-        .snapshot()
-        .find((s) => s.sessionId === event.tool.sessionId);
+      const sessionId = event.kind === "tool" ? event.tool.sessionId : event.transition.sessionId;
+      const owner = this.inner.snapshot().find((s) => s.sessionId === sessionId);
       if (owner != null && this.visible(this.roleFor(owner))) {
         listener(event);
       }
