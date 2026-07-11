@@ -206,6 +206,39 @@ existing death detector (`PODIUM_HANG_MS`, default 5 min silent-after-beat)
 becomes the *crash* detector, and the Arbiter-side timer stays as the
 *wake-path* detector — they cover different failures and are both worth having.
 
+## Addendum (same day, ~08:45): the wake chain is FIXED and SHOWN working — plus one latent loop hazard
+
+Written after a live `session-turn-end` card landed in this diagnostic session's
+own TUI. What changed since the report above:
+
+- **The hook fix landed** — `podium-turn-signal.sh` rewritten 08:03 with the
+  floated shape (`PAYLOAD="$(cat)"`, script via `python3 -c`, payload re-piped;
+  `PODIUM_SIGNAL_LOG` opt-in included). Podium restarted 08:04 (new pid 1851;
+  my in-memory probe transitions are gone with the old process).
+- **The wake chain is SHOWN working end-to-end:** a real koru session's turn
+  ended at 08:45:23 → fixed Stop hook POSTed → Podium broadcast → the
+  launcher-owned governor's `turn-end-wake.ts` (the worker's own refactor —
+  agent sink + monitor now live in the supervisor, `~/src/6digit/src/bun/`)
+  gated it, spooled it, and `zmx-submit`ted the brief into the marked session.
+  First successful turn-end wake since 21:11 on Jul 10.
+- **Deliveries are currently routed to the diagnostic session, not the
+  Arbiter:** `~/.6digit-cordial/arbiter.json` was edited ~08:44 to
+  `zmxSession: "wake-probe"` (with `claudeSessionId` and `since` preserved —
+  a hand-shaped edit, presumably to live-test the chain). Re-point it back to
+  the Arbiter's surface when the test is done, or its ambient feed keeps
+  landing here.
+- **Latent loop hazard in that marker shape:** the turn-end monitor's loop
+  guard compares a stop's `session_id` to the marker's `claudeSessionId`. Right
+  now those disagree with the delivery target (`zmxSession: wake-probe`, but
+  `claudeSessionId` = the Arbiter's). Nothing loops **today only because
+  wake-probe doesn't journal** — its stops die at the gate's
+  "unknown session" check. The moment the mint fix (env scrub) makes marked-able
+  sessions journal, a marker whose `claudeSessionId` doesn't match the target's
+  real id becomes a slow self-wake loop (own turn-end → wake → turn → …,
+  bounded only by the 120s per-session dedup). Rule to encode wherever
+  re-marking happens: **when `zmxSession` changes, `claudeSessionId` must be
+  set to the new target's actual Claude session id, atomically.**
+
 ## Corrections to beliefs encoded elsewhere (for the Arbiter's loadout)
 
 - "Self-minted sessions may not journal" → they **never** journal while
