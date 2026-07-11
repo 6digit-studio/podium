@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.6digit.wake</string>
+
+  <!-- The Arbiter WAKE — the standalone always-up wake service, sibling to Podium.
+       It READS Podium's read model (:7878 /events) and wakes the marked Arbiter on
+       worker turn-ends (agent sink) and on crashed/hung sessions (death-wake). It is a
+       SEPARATE process from Podium's server (Podium stays the dumb substrate) and lives
+       OUTSIDE the cordial launcher/supervisor (which governs ONLY presence). Wake-ups
+       used to ride the supervisor and died when the launcher closed; its own launchd
+       agent fixes that — an Arbiter gets woken regardless of the presence stack. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/etc/profiles/per-user/larsde/bin/bun</string>
+    <string>run</string>
+    <string>src/wake/index.ts</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/larsde/src/6digit-podium</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- bun on PATH; the FULL tool PATH baked in (single machine, hardcode approved) so
+         the wake's own `zmx list` alive-check and the zmx-submit wrapper resolve zmx.
+         HOME points home so the durable marker (~/.6digit-cordial/arbiter.json) and the
+         agent spool (~/.6digit-cordial/agent-spool.jsonl) resolve. -->
+    <key>PATH</key>
+    <string>/etc/profiles/per-user/larsde/bin:/Users/larsde/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/larsde</string>
+  </dict>
+
+  <!-- Start at login and keep alive: if the wake dies, launchd brings it back
+       (throttled). Wake-ups must survive everything, so it is as durable as Podium. -->
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+
+  <key>StandardOutPath</key>
+  <string>/Users/larsde/Library/Logs/wake.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/larsde/Library/Logs/wake.err.log</string>
+</dict>
+</plist>

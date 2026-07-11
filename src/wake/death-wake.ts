@@ -1,0 +1,102 @@
+// death-wake.ts — the supervisor's half of session death-detection.
+//
+// Podium (always-up, launchd) detects a session that crashed or hung — one that was
+// beating (PostToolUse heartbeats) and went silent WITHOUT a clean Stop — and emits
+// `{ kind: "transition", event: "dead" }` on its /events stream. This module turns that
+// into an Arbiter wake: read the durable marker, zmx-submit into the marked session.
+//
+// It lives in the STANDALONE WAKE SERVICE (com.6digit.wake), sibling to Podium — NOT in
+// the cordial supervisor, and never in narrate. The motivating silent death is narrate
+// dying unnoticed, so the death-wake must outlive the presence stack entirely. Its own
+// always-up launchd agent gives it exactly that: it reads Podium over localhost and can't
+// inherit cordial's outage. ("Always-up" is only true while com.6digit.wake is loaded —
+// if it isn't, this never fires.)
+
+import { spawn } from "bun";
+import { readArbiterMarker } from "./arbiter-marker";
+
+const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
+// The zmx-submit wrapper (self-discovers ZMX_DIR in bash, so a launchd child works).
+const ZMX_SUBMIT = "/Users/larsde/src/6digit-cordial/src/bun/zmx-submit";
+const RECONNECT_MS = 3000;
+const WAKE_DEDUP_MS = 300_000; // don't re-wake for the same dead session within 5 min
+
+const lastWoke = new Map<string, number>();
+
+async function wakeArbiter(deadSessionId: string): Promise<void> {
+  const marker = readArbiterMarker();
+  if (marker == null) {
+    console.error("[death-wake] a session died but no Arbiter is marked — nowhere to wake");
+    return;
+  }
+  // Don't try to wake the Arbiter about its OWN death — it's dead; its liveness is the
+  // keeper's story (arbiter-liveness signal), not a self-delivered wake.
+  if (marker.claudeSessionId != null && deadSessionId === marker.claudeSessionId) {
+    console.error(`[death-wake] the ARBITER's own session (${deadSessionId}) died — can't wake it; skipping`);
+    return;
+  }
+  const now = Date.now();
+  if (now - (lastWoke.get(deadSessionId) ?? 0) < WAKE_DEDUP_MS) return;
+  lastWoke.set(deadSessionId, now);
+
+  const msg =
+    `⚠️ SESSION DIED — ${deadSessionId} stopped responding without ending its turn ` +
+    `(crashed or hung). It fired no Stop; only its heartbeat gap caught it. Check on it.`;
+  try {
+    const p = spawn([ZMX_SUBMIT, marker.zmxSession, msg], { stdout: "pipe", stderr: "pipe" });
+    if ((await p.exited) !== 0) {
+      console.error(`[death-wake] zmx-submit to ${marker.zmxSession} failed: ${(await new Response(p.stderr).text()).trim()}`);
+    } else {
+      console.log(`[death-wake] woke Arbiter ${marker.zmxSession} about dead session ${deadSessionId}`);
+    }
+  } catch (err) {
+    console.error(`[death-wake] wake threw: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** Watch Podium's /events for "dead" transitions and wake the Arbiter. Reconnects. */
+export function startDeathWake(): { stop: () => void } {
+  let ws: WebSocket | null = null;
+  let stopped = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function connect(): void {
+    if (stopped) return;
+    ws = new WebSocket(`${PODIUM_URL.replace(/^http/, "ws")}/events`);
+    ws.onopen = () => console.log(`[death-wake] watching Podium ${PODIUM_URL} for dead sessions`);
+    ws.onmessage = (event) => {
+      let msg: { kind?: string; transition?: { event?: string; sessionId?: string } };
+      try {
+        msg = JSON.parse(String((event as MessageEvent).data));
+      } catch {
+        return;
+      }
+      if (msg.kind === "transition" && msg.transition?.event === "dead" && msg.transition.sessionId) {
+        void wakeArbiter(String(msg.transition.sessionId));
+      }
+    };
+    ws.onclose = () => {
+      if (!stopped) reconnectTimer = setTimeout(connect, RECONNECT_MS);
+    };
+    ws.onerror = () => {
+      try {
+        ws?.close();
+      } catch {
+        /* already closing */
+      }
+    };
+  }
+
+  connect();
+  return {
+    stop: () => {
+      stopped = true;
+      if (reconnectTimer != null) clearTimeout(reconnectTimer);
+      try {
+        ws?.close();
+      } catch {
+        /* already closed */
+      }
+    },
+  };
+}

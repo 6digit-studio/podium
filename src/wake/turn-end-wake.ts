@@ -1,0 +1,299 @@
+// turn-end-wake.ts — the supervisor's half of the Arbiter TURN-END wake.
+//
+// The wake chain: a worker session's turn ends → its Stop hook POSTs a transition to
+// Podium (:7878/transitions) → Podium emits {kind:"transition", event:"stop"} on its
+// /events stream → THIS module gates which turn-ends are surprising enough to wake the
+// Arbiter, and delivers the passers as a batched brief into the marked Arbiter session's
+// TUI via the zmx-submit wrapper.
+//
+// It lives in the STANDALONE WAKE SERVICE (com.6digit.wake), sibling to Podium — the SAME
+// home as death-wake. The consumer first lived inside cordial's NARRATE process, a
+// supervised, churning child: when narrate restarted or died, the wake consumer died with
+// it (it was down from ~21:11 on 2026-07-10). It then moved to the cordial supervisor, but
+// that still tied wake-ups to the launcher's lifetime. Now it is its OWN always-up launchd
+// agent that READS Podium over localhost and outlives the whole presence stack. There must
+// be exactly ONE consumer home — two agent sinks would double-deliver.
+//
+// Ported (not cross-repo imported) from 6digit-cordial/src/bun/{arbiter.ts (agent sink)
+// + narrator.ts (turn-end monitor)} so the wake service carries no fragile dependency on a
+// cordial module. It parallels death-wake's Podium connection (a raw WS to the standalone
+// :7878), and reads the same durable marker + spools to the same ~/.6digit-cordial paths.
+
+import { appendFileSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+import { spawn } from "bun";
+import { readArbiterMarker } from "./arbiter-marker";
+import { discoverZmxDir } from "./zmx-discover";
+
+// Ensure zmx can find the supacode surface sockets even when launched by launchd. The
+// zmx-submit wrapper self-discovers ZMX_DIR in bash (so DELIVERY works regardless), but
+// our OWN in-process `zmx list` alive-check needs it in the environment.
+if (!process.env.ZMX_DIR) {
+  const dir = discoverZmxDir();
+  if (dir) {
+    process.env.ZMX_DIR = dir;
+    console.log(`[turn-end-wake] discovered ZMX_DIR=${dir}`);
+  } else {
+    console.error("[turn-end-wake] no ZMX_DIR found — zmx is blind; the arbiter alive-check + delivery may not work");
+  }
+}
+
+const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
+// The zmx-submit wrapper (self-discovers ZMX_DIR in bash; does the mouse-tracking re-arm).
+const ZMX_SUBMIT = "/Users/larsde/src/6digit-cordial/src/bun/zmx-submit";
+const STORE_DIR = join(homedir(), ".6digit-cordial");
+const SPOOL_PATH = join(STORE_DIR, "agent-spool.jsonl");
+// Backplane coordination repos (Victoria) never wake the Arbiter (same lens the wall applies).
+const VICTORIA_REPO = process.env.CORDIAL_VICTORIA_REPO ?? join(homedir(), "src", "6digit-victoria");
+const RECONNECT_MS = 3000;
+
+// The clock period is tunable (how chatty the arbiter's ambient feed is)…
+const SINK_CLOCK_MS = Number.parseInt(process.env.CORDIAL_AGENT_SINK_CLOCK_MS ?? "30000", 10);
+// …but the max-rate clamp is a CODE CONSTANT, deliberately not env-tunable: the mechanical
+// backstop that survives any misconfiguration. No matter what the clock says, the sink will
+// never submit more often than this, more cards than this per brief, or buffer more than this.
+const CLAMP_MIN_SUBMIT_INTERVAL_MS = 10_000;
+const CLAMP_MAX_CARDS_PER_SUBMIT = 12;
+const CLAMP_MAX_PENDING = 200;
+// Per-session wake de-dup — a session that ends turns rapidly must not spam the Arbiter.
+const WAKE_DEDUP_MS = Number.parseInt(process.env.CORDIAL_TURN_WAKE_DEDUP_MS ?? "120000", 10);
+
+// ---------------------------------------------------------------------------
+// Card — the minimal shape the brief needs (a subset of cordial's StoredFiring).
+// The turn-end monitor is the only producer, so we set exactly these fields.
+// ---------------------------------------------------------------------------
+export type Card = {
+  name: string;
+  kind: "measured" | "sensed";
+  value?: number | string;
+  unit?: string;
+  note?: string;
+  ticket?: number;
+  source?: string;
+  repo?: string;
+};
+
+function describeCard(c: Card): string {
+  const val = c.value !== undefined && c.value !== null && c.value !== "" ? ` = ${c.value}${c.unit ? " " + c.unit : ""}` : "";
+  const tk = c.ticket !== undefined && c.ticket !== null ? ` ticket #${c.ticket}` : "";
+  const src = c.source ? ` · via ${c.source}` : "";
+  const note = c.note ? ` — ${c.note}` : "";
+  return `⚡ ${c.name}${val} (${c.kind}${tk})${src}${note}`;
+}
+
+/** One submitted brief per clock period: header, one line per card, signature. */
+export function composeBrief(cards: Card[], droppedUnderFlood: number): string {
+  const lines = cards.map(describeCard);
+  const overflow = droppedUnderFlood > 0 ? `\n(+${droppedUnderFlood} older card(s) dropped under flood — full record in ${SPOOL_PATH})` : "";
+  return `SIGNALS — ${cards.length} card(s) on your agent sink:\n${lines.join("\n")}${overflow}\n` + `— cordial signals bus (agent sink)`;
+}
+
+/** `zmx list` prints one `name=<session>\tpid=...` line per live session. */
+async function zmxSessionAlive(name: string): Promise<boolean> {
+  const proc = spawn(["zmx", "list"], { stdout: "pipe", stderr: "pipe" });
+  const out = await new Response(proc.stdout).text();
+  if ((await proc.exited) !== 0) {
+    throw new Error(`zmx list exited ${proc.exitCode}: ${(await new Response(proc.stderr).text()).trim()}`);
+  }
+  return out.split("\n").some((l) => l.trim().startsWith(`name=${name}\t`) || l.trim() === `name=${name}`);
+}
+
+// ---------------------------------------------------------------------------
+// The gate — which turn-ends are surprising enough to wake the Arbiter. Conservative
+// v1 (loop-guard + backplane + dedup), the tunable smart part over the dumb Stop hook.
+// ---------------------------------------------------------------------------
+
+type SessionRecord = { sessionId: string; cwd: string; title: string | null };
+type SessionTransition = { sessionId: string; event: "stop" | "beat" | "dead"; ts: number };
+
+export function shouldWakeArbiter(
+  session: SessionRecord | undefined,
+  ts: number,
+  arbiterClaudeId: string | null,
+  lastWokeForSession: Map<string, number>,
+): { wake: boolean; why: string } {
+  if (!session) return { wake: false, why: "unknown session — no context to judge" };
+  // LOOP GUARD: never wake the Arbiter about its OWN turn-ends. Delivering a wake INTO the
+  // arbiter starts a turn whose end would wake again → runaway loop. Match the marker's
+  // authoritative claude session id EXACTLY — not cwd, which would wrongly silence any
+  // non-Arbiter session opened in the Arbiter's repo.
+  if (arbiterClaudeId && session.sessionId === arbiterClaudeId) {
+    return { wake: false, why: "arbiter's own session (loop guard)" };
+  }
+  if (session.cwd.startsWith(VICTORIA_REPO)) return { wake: false, why: "backplane repo" };
+  const last = lastWokeForSession.get(session.sessionId) ?? 0;
+  if (ts - last < WAKE_DEDUP_MS) return { wake: false, why: "de-duped (recent wake for this session)" };
+  return { wake: true, why: "main-session turn end" };
+}
+
+// ---------------------------------------------------------------------------
+// startTurnEndWake — the whole organ: Podium WS (sessions map + stop transitions),
+// the gate, the durable-spooled agent sink, the clamped zmx-submit delivery.
+// ---------------------------------------------------------------------------
+
+export function startTurnEndWake(): { stop: () => void } {
+  const sessions = new Map<string, SessionRecord>();
+  const lastWokeForSession = new Map<string, number>();
+  const pending: Card[] = [];
+  let droppedUnderFlood = 0;
+  let lastSubmitAt = 0;
+  let submitting = false;
+  let lastHoldReason: string | null = null;
+
+  // --- the agent sink (spool-first, clamp, deliver) ---
+  function push(card: Card): void {
+    // Spool FIRST — the durable record exists even if delivery never happens (arbiter
+    // unmarked, dead, or the flood clamp drops the in-memory copy). A dead/unmarked
+    // Arbiter loses nothing; held briefs retry when it returns.
+    try {
+      mkdirSync(STORE_DIR, { recursive: true });
+      appendFileSync(SPOOL_PATH, JSON.stringify({ ...card, at: Date.now() }) + "\n");
+    } catch (err) {
+      console.error(`[turn-end-wake] agent spool append FAILED for ${card.name}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    pending.push(card);
+    // Memory clamp: a producer flood keeps spooling durably but cannot grow the buffer
+    // without bound. Oldest go first, and the next brief SAYS so.
+    while (pending.length > CLAMP_MAX_PENDING) {
+      pending.shift();
+      droppedUnderFlood++;
+    }
+  }
+
+  function hold(reason: string): void {
+    if (lastHoldReason !== reason) {
+      lastHoldReason = reason;
+      console.log(`[turn-end-wake] agent sink holding ${pending.length} card(s) — ${reason}`);
+    }
+  }
+
+  async function flush(): Promise<void> {
+    if (submitting || pending.length === 0) return;
+    const marker = readArbiterMarker(); // re-read live: re-marking takes effect with no restart
+    const session = marker?.zmxSession ?? null;
+    if (!session) return hold("no arbiter marked");
+    let alive: boolean;
+    try {
+      alive = await zmxSessionAlive(session);
+    } catch (err) {
+      return hold(`zmx list failed (${err instanceof Error ? err.message : String(err)})`);
+    }
+    if (!alive) return hold(`arbiter ${session} not alive in zmx list`);
+    // The rate clamp proper: even a misconfigured 100ms clock can't beat this.
+    if (Date.now() - lastSubmitAt < CLAMP_MIN_SUBMIT_INTERVAL_MS) return;
+    lastHoldReason = null;
+
+    const batch = pending.splice(0, CLAMP_MAX_CARDS_PER_SUBMIT);
+    const dropped = droppedUnderFlood;
+    droppedUnderFlood = 0;
+    const brief = composeBrief(batch, dropped);
+    submitting = true;
+    lastSubmitAt = Date.now();
+    try {
+      // Delivery via zmx-submit — types the brief AND submits a settled lone CR (raw
+      // `zmx send text\r` reads as a paste in a Claude TUI and never submits), then
+      // re-arms mouse-tracking (?1002/?1006) that the send dropped. All in the wrapper.
+      const proc = spawn([ZMX_SUBMIT, session, brief], { stdout: "pipe", stderr: "pipe" });
+      if ((await proc.exited) !== 0) {
+        const err = (await new Response(proc.stderr).text()).trim();
+        // Delivery failed — cards go BACK on the front of the buffer (standing state, not
+        // evaporating asks) and the next tick retries.
+        pending.unshift(...batch);
+        droppedUnderFlood += dropped;
+        console.error(`[turn-end-wake] zmx-submit to ${session} failed (exit ${proc.exitCode}): ${err}`);
+        return;
+      }
+      console.log(`[turn-end-wake] delivered ${batch.length} card(s) to ${session}${dropped ? ` (+${dropped} dropped under flood)` : ""}`);
+    } catch (err) {
+      pending.unshift(...batch);
+      droppedUnderFlood += dropped;
+      console.error(`[turn-end-wake] agent sink delivery threw: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      submitting = false;
+    }
+  }
+
+  // --- the turn-end monitor (gate → push) ---
+  function onTransition(t: SessionTransition): void {
+    if (t.event !== "stop") return;
+    const session = sessions.get(t.sessionId);
+    const arbiterClaudeId = readArbiterMarker()?.claudeSessionId ?? null; // live loop-guard identity
+    const { wake, why } = shouldWakeArbiter(session, t.ts, arbiterClaudeId, lastWokeForSession);
+    if (!wake || !session) {
+      console.log(`[turn-end-wake] ${t.sessionId} — not waking: ${why}`);
+      return;
+    }
+    lastWokeForSession.set(t.sessionId, t.ts);
+    const label = session.title ?? basename(session.cwd);
+    push({
+      name: "session-turn-end",
+      kind: "measured",
+      value: label,
+      note: `turn ended — ${basename(session.cwd)}${session.title ? ` · ${session.title}` : ""} (${session.cwd})`,
+      source: "turn-end-monitor",
+      repo: "6digit-cordial",
+    });
+    console.log(`[turn-end-wake] woke arbiter for ${t.sessionId} (${label})`);
+  }
+
+  // --- the Podium connection (parallels death-wake: raw WS to standalone :7878) ---
+  let ws: WebSocket | null = null;
+  let stopped = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function connect(): void {
+    if (stopped) return;
+    ws = new WebSocket(`${PODIUM_URL.replace(/^http/, "ws")}/events`);
+    ws.onopen = () => console.log(`[turn-end-wake] watching Podium ${PODIUM_URL} for turn-ends`);
+    ws.onmessage = (event) => {
+      let msg: {
+        kind?: string;
+        sessions?: Array<{ sessionId: string; cwd: string; title: string | null }>;
+        transition?: { event?: string; sessionId?: string; ts?: number };
+      };
+      try {
+        msg = JSON.parse(String((event as MessageEvent).data));
+      } catch {
+        return;
+      }
+      if (msg.kind === "sessions" && Array.isArray(msg.sessions)) {
+        // Snapshot (on connect) + deltas — keep the map fresh so the gate has context.
+        for (const s of msg.sessions) sessions.set(s.sessionId, { sessionId: s.sessionId, cwd: s.cwd, title: s.title ?? null });
+        return;
+      }
+      if (msg.kind === "transition" && msg.transition?.sessionId && msg.transition.event === "stop") {
+        onTransition({ sessionId: String(msg.transition.sessionId), event: "stop", ts: typeof msg.transition.ts === "number" ? msg.transition.ts : Date.now() });
+      }
+    };
+    ws.onclose = () => {
+      if (!stopped) reconnectTimer = setTimeout(connect, RECONNECT_MS);
+    };
+    ws.onerror = () => {
+      try {
+        ws?.close();
+      } catch {
+        /* already closing */
+      }
+    };
+  }
+
+  connect();
+  const timer = setInterval(() => void flush(), Math.max(SINK_CLOCK_MS, CLAMP_MIN_SUBMIT_INTERVAL_MS));
+  console.log(
+    `[turn-end-wake] agent sink live (clock ${SINK_CLOCK_MS}ms, clamp: ≥${CLAMP_MIN_SUBMIT_INTERVAL_MS}ms between submits, ≤${CLAMP_MAX_CARDS_PER_SUBMIT} cards/brief, ≤${CLAMP_MAX_PENDING} buffered)`,
+  );
+
+  return {
+    stop: () => {
+      stopped = true;
+      clearInterval(timer);
+      if (reconnectTimer != null) clearTimeout(reconnectTimer);
+      try {
+        ws?.close();
+      } catch {
+        /* already closed */
+      }
+    },
+  };
+}
