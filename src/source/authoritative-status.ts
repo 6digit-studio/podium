@@ -20,6 +20,21 @@
 // the death detector pushes a "dead" transition. Live consumers (the wall, the
 // Arbiter-wake monitor, the supervisor death-wake) see them immediately.
 //
+// TOOL-IN-FLIGHT is a second, independent suppression on top of arm/disarm (added
+// 2026-07-11 after a false "SESSION DIED" wake against a session grinding an 8-minute
+// no-cache regression suite as a single Bash tool call). PostToolUse ("beat") fires only
+// AFTER a tool completes — during a long-running tool there are NO beats, so the armed
+// session looks silent past `hangMs` even though it's alive at high CPU. There was no
+// "a tool STARTED" signal to tell death-detection to hold off. Fix: a PreToolUse hook
+// posts "tool-start"; we track it per-session and `checkDeaths` skips any session that is
+// currently tool-in-flight, independent of how long it's been silent. Cleared by the
+// matching "beat" (tool finished) or by "stop" (turn ended, whichever tool triggered it
+// abandoned). Known residual, intentionally NOT fixed here: a genuinely WEDGED tool
+// (tool-start with no PostToolUse ever) stays in-flight forever, so death never fires for
+// it — acceptable versus false-firing on every long legitimate tool. The backstop for the
+// wedged case is zmx terminal-activity (a frozen `zmx history <session>` buffer across a
+// poll interval = truly stuck) — empirically proven to work, not yet wired in here.
+//
 // ARM/DISARM is by PROCESSING ORDER, never by the transition's own `ts` field (found
 // live 2026-07-11: session 75F2029A-B335-484E-92FE-BE5E18D8A0E3 logged 14 clean beats
 // then one stop — nothing after — yet still got a false "SESSION DIED" wake). Root
@@ -56,6 +71,9 @@ export class AuthoritativeStatusSource implements SessionSource {
   // sessionId → currently mid-turn (a beat was processed with no stop processed since).
   // Arrival/processing-order truth, deliberately NOT derived from `ts` — see header note.
   private readonly armed = new Set<string>();
+  // sessionId → a tool is currently running (tool-start seen, no matching beat/stop yet).
+  // Independent of `armed` — suppresses checkDeaths regardless of hangMs. See header note.
+  private readonly toolInFlight = new Set<string>();
   private readonly deadFlagged = new Set<string>(); // emitted "dead" already (don't repeat)
   private readonly listeners = new Set<(event: SourceEvent) => void>();
   private readonly hangMs: number;
@@ -94,7 +112,7 @@ export class AuthoritativeStatusSource implements SessionSource {
     return this.inner.snapshot().map((s) => this.apply(s));
   }
 
-  /** Record an authoritative transition ("stop" or "beat"). "dead" is emitted, not ingested. */
+  /** Record an authoritative transition ("stop", "beat", or "tool-start"). "dead" is emitted, not ingested. */
   record(transition: SessionTransition): void {
     const { sessionId, event, ts } = transition;
     if (event === "stop") {
@@ -103,6 +121,7 @@ export class AuthoritativeStatusSource implements SessionSource {
       // disarms NOW regardless of what `ts` says (see header note — `ts` is not trusted
       // for ordering). Subsequent beat-silence is expected idle, not a hang.
       this.armed.delete(sessionId);
+      this.toolInFlight.delete(sessionId); // whatever tool triggered this turn is moot now
       const snapshot = this.snapshot();
       for (const listener of this.listeners) {
         listener({ kind: "sessions", sessions: snapshot });
@@ -111,16 +130,27 @@ export class AuthoritativeStatusSource implements SessionSource {
       return;
     }
     if (event === "beat") {
-      // A beat means the session is alive and working. Track it, (re-)arm death
-      // detection — the first beat after a stop means a fresh turn started — un-flag
-      // any prior death (resurrected), and drop a stale stop override (it resumed). No
-      // snapshot re-emit: liveness isn't a status flip — the journal already derives
-      // "working".
+      // A beat means a tool call FINISHED — the session is alive and working. Track it,
+      // (re-)arm death detection — the first beat after a stop means a fresh turn
+      // started — un-flag any prior death (resurrected), drop a stale stop override (it
+      // resumed), and clear tool-in-flight (this is the matching completion for whatever
+      // tool-start preceded it). No snapshot re-emit: liveness isn't a status flip — the
+      // journal already derives "working".
       this.beats.set(sessionId, ts);
       this.armed.add(sessionId);
       this.deadFlagged.delete(sessionId);
+      this.toolInFlight.delete(sessionId);
       const stop = this.stops.get(sessionId);
       if (stop != null && ts > stop) this.stops.delete(sessionId);
+      return;
+    }
+    if (event === "tool-start") {
+      // A tool call STARTED (PreToolUse). No PostToolUse beat comes until it finishes —
+      // for a long-running tool that can be minutes with zero beats — so mark this
+      // session tool-in-flight and checkDeaths holds off regardless of hangMs. Does NOT
+      // itself arm/disarm or touch `beats`; a session with no beat yet this turn stays
+      // exactly as armed/disarmed as it was (see header note on the residual this leaves).
+      this.toolInFlight.add(sessionId);
       return;
     }
     // "dead" is never ingested — ignore defensively.
@@ -134,10 +164,12 @@ export class AuthoritativeStatusSource implements SessionSource {
         this.beats.delete(sessionId);
         this.deadFlagged.delete(sessionId);
         this.armed.delete(sessionId);
+        this.toolInFlight.delete(sessionId);
         continue;
       }
       if (this.deadFlagged.has(sessionId)) continue;
       if (!this.armed.has(sessionId)) continue; // disarmed by a stop — cleanly idle, not dead
+      if (this.toolInFlight.has(sessionId)) continue; // a tool is running — alive, just beat-less
       if (now - beatTs <= this.hangMs) continue; // still within the alive window
       // Was working, went silent, never said stop → crashed or hung mid-turn.
       this.deadFlagged.add(sessionId);

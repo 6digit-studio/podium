@@ -151,4 +151,72 @@ describe("AuthoritativeStatusSource — death detection", () => {
     expect(deadCount(events)).toBe(0);
     src.stop();
   });
+
+  // 2026-07-11 — a second death-wake false-positive class: a session waiting on a
+  // long subprocess (e.g. an 8-minute no-cache regression suite) makes NO
+  // PostToolUse beats until the tool finishes, so the beat-silence window alone
+  // false-positives "died mid-turn" while it's genuinely alive and working. Fixed
+  // by tracking tool-in-flight via a PreToolUse "tool-start" signal, independent of
+  // (and layered on top of) the existing armed/disarmed state machine.
+  describe("tool-in-flight suppression", () => {
+    test("beat, then tool-start, then silence past threshold: NO death (tool in-flight = alive)", async () => {
+      const src = new AuthoritativeStatusSource(fakeInner([]), { hangMs: 30, deathCheckMs: 10 });
+      const events: SourceEvent[] = [];
+      src.subscribe((e) => events.push(e));
+      await src.start();
+
+      const t = Date.now();
+      src.record({ sessionId: "tif1", event: "beat", ts: t }); // arms + starts the hang window
+      src.record({ sessionId: "tif1", event: "tool-start", ts: t + 1 }); // long tool begins
+      await sleep(80); // well past hangMs — a long tool call is still running
+
+      expect(deadCount(events)).toBe(0);
+      src.stop();
+    });
+
+    test("beat, tool-start, beat (tool done), then silence past threshold: death fires (genuinely silent now)", async () => {
+      const src = new AuthoritativeStatusSource(fakeInner([]), { hangMs: 30, deathCheckMs: 10 });
+      const events: SourceEvent[] = [];
+      src.subscribe((e) => events.push(e));
+      await src.start();
+
+      const t = Date.now();
+      src.record({ sessionId: "tif2", event: "beat", ts: t });
+      src.record({ sessionId: "tif2", event: "tool-start", ts: t + 1 });
+      src.record({ sessionId: "tif2", event: "beat", ts: t + 2 }); // tool finished — in-flight cleared
+      await sleep(80); // now genuinely silent
+
+      expect(deadCount(events)).toBe(1);
+      src.stop();
+    });
+
+    test("beat, then silence with no tool-start and no stop: death fires (real hang between tools)", async () => {
+      const src = new AuthoritativeStatusSource(fakeInner([]), { hangMs: 30, deathCheckMs: 10 });
+      const events: SourceEvent[] = [];
+      src.subscribe((e) => events.push(e));
+      await src.start();
+
+      src.record({ sessionId: "tif3", event: "beat", ts: Date.now() });
+      await sleep(80); // no tool-start ever arrived — this is the pre-existing hang case
+
+      expect(deadCount(events)).toBe(1);
+      src.stop();
+    });
+
+    test("stop, then silence: NO death (disarmed — existing behavior, unaffected by tool tracking)", async () => {
+      const src = new AuthoritativeStatusSource(fakeInner([]), { hangMs: 30, deathCheckMs: 10 });
+      const events: SourceEvent[] = [];
+      src.subscribe((e) => events.push(e));
+      await src.start();
+
+      const t = Date.now();
+      src.record({ sessionId: "tif4", event: "beat", ts: t });
+      src.record({ sessionId: "tif4", event: "tool-start", ts: t + 1 });
+      src.record({ sessionId: "tif4", event: "stop", ts: t + 2 }); // turn ended cleanly
+      await sleep(80);
+
+      expect(deadCount(events)).toBe(0);
+      src.stop();
+    });
+  });
 });

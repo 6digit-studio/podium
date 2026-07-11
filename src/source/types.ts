@@ -98,11 +98,15 @@ export type SessionTransition = {
   sessionId: string;
   /**
    * - "stop" — a Stop hook: the turn ended cleanly (ingested).
-   * - "beat" — a PostToolUse hook: the session is alive and churning (ingested).
+   * - "beat" — a PostToolUse hook: a tool call FINISHED, session alive/churning (ingested).
+   * - "tool-start" — a PreToolUse hook: a tool call STARTED (ingested). Marks the
+   *   session tool-in-flight so death-detection doesn't mistake a long-running tool
+   *   (no PostToolUse beats until it finishes) for silence. Cleared by the matching
+   *   "beat" (tool done) or by "stop".
    * - "dead" — EMITTED by the death detector when a beating session goes silent
    *   without a clean stop (crashed/hung). Never ingested.
    */
-  event: "stop" | "beat" | "dead";
+  event: "stop" | "beat" | "tool-start" | "dead";
   ts: number; // epoch ms the transition happened
 };
 
