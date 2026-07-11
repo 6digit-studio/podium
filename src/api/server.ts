@@ -363,6 +363,11 @@ export class PodiumServer {
     // ts is advisory — a missing/garbage clock from a dumb hook must not reject the
     // signal, so fall back to server-now. (The hook sends epoch ms.)
     const at = typeof ts === "number" && Number.isFinite(ts) && ts > 0 ? ts : Date.now();
+    // This ingest was a silent no-op for every session from 00:15 to 06:xx on 2026-07-11
+    // (a hook stdin bug — see podium-turn-signal.sh) and NOTHING here logged it, so the
+    // outage was invisible from this end too. One line per transition, unconditionally —
+    // ingest volume is one line per turn-end/heartbeat, cheap enough to always log.
+    console.error(`[podium] transition ingested: sessionId=${sessionId} event=${event}`);
     this.onTransition({ sessionId, event, ts: at });
     return json({ ok: true });
   }
