@@ -73,4 +73,82 @@ describe("AuthoritativeStatusSource — death detection", () => {
     expect(events.filter((e) => e.kind === "transition" && e.transition.event === "dead").length).toBe(2);
     src.stop();
   });
+
+  // The three gate cases from the 2026-07-11 false-positive fix, stated exactly as
+  // the incident named them: beat/stop is a per-session ARM/DISARM state machine.
+  function deadCount(events: SourceEvent[]): number {
+    return events.filter((e) => e.kind === "transition" && e.transition.event === "dead").length;
+  }
+
+  test("gate case 1 — beat, then stop, then silence past threshold: NO death alert", async () => {
+    const src = new AuthoritativeStatusSource(fakeInner([]), { hangMs: 30, deathCheckMs: 10 });
+    const events: SourceEvent[] = [];
+    src.subscribe((e) => events.push(e));
+    await src.start();
+
+    const t = Date.now();
+    src.record({ sessionId: "gate1", event: "beat", ts: t });
+    src.record({ sessionId: "gate1", event: "stop", ts: t + 1 });
+    await sleep(80); // well past hangMs
+
+    expect(deadCount(events)).toBe(0);
+    src.stop();
+  });
+
+  test("gate case 2 — beat, then silence past threshold with NO stop: death alert STILL fires (real crash/hang preserved)", async () => {
+    const src = new AuthoritativeStatusSource(fakeInner([]), { hangMs: 30, deathCheckMs: 10 });
+    const events: SourceEvent[] = [];
+    src.subscribe((e) => events.push(e));
+    await src.start();
+
+    src.record({ sessionId: "gate2", event: "beat", ts: Date.now() });
+    await sleep(80);
+
+    expect(deadCount(events)).toBe(1);
+    src.stop();
+  });
+
+  test("gate case 3 — beat, stop, beat (new turn), then silence with no stop: death alert fires (re-arm)", async () => {
+    const src = new AuthoritativeStatusSource(fakeInner([]), { hangMs: 30, deathCheckMs: 10 });
+    const events: SourceEvent[] = [];
+    src.subscribe((e) => events.push(e));
+    await src.start();
+
+    const t = Date.now();
+    src.record({ sessionId: "gate3", event: "beat", ts: t });
+    src.record({ sessionId: "gate3", event: "stop", ts: t + 1 });
+    await sleep(15); // well under hangMs — no death yet
+    expect(deadCount(events)).toBe(0);
+
+    src.record({ sessionId: "gate3", event: "beat", ts: Date.now() }); // new turn re-arms
+    await sleep(80); // this turn goes silent with no stop
+    expect(deadCount(events)).toBe(1);
+    src.stop();
+  });
+
+  // The exact bug found live 2026-07-11 (session 75F2029A-B335-484E-92FE-BE5E18D8A0E3):
+  // hooks stamp `ts` inside their own short-lived subprocess at POST time, not at the
+  // real tool/turn-completion moment. Under concurrent load a `beat`'s subprocess can be
+  // scheduled late enough that its `ts` NUMERICALLY EXCEEDS a `stop` recorded afterward,
+  // even though the stop was the last thing actually processed. The old `stop >= beatTs`
+  // comparison trusted that client clock and false-positived; arm/disarm must be by
+  // processing order instead, so a stop disarms even when its `ts` is smaller than the
+  // beat that (in real server processing order) preceded it.
+  test("regression — a stop whose ts is SMALLER than the prior beat's ts (subprocess-jitter) still disarms", async () => {
+    const src = new AuthoritativeStatusSource(fakeInner([]), { hangMs: 30, deathCheckMs: 10 });
+    const events: SourceEvent[] = [];
+    src.subscribe((e) => events.push(e));
+    await src.start();
+
+    const t = Date.now();
+    // Processed in this order — beat, then stop — but the stop's OWN ts is smaller,
+    // exactly the subprocess-jitter shape from the live incident (a delayed hook
+    // subprocess samples a later wall-clock ts than one that runs promptly afterward).
+    src.record({ sessionId: "jitter", event: "beat", ts: t });
+    src.record({ sessionId: "jitter", event: "stop", ts: t - 500 });
+    await sleep(80); // past hangMs relative to the beat's ts
+
+    expect(deadCount(events)).toBe(0);
+    src.stop();
+  });
 });

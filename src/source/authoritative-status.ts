@@ -19,6 +19,20 @@
 // It re-emits: recording a stop pushes a fresh (overridden) snapshot AND a transition;
 // the death detector pushes a "dead" transition. Live consumers (the wall, the
 // Arbiter-wake monitor, the supervisor death-wake) see them immediately.
+//
+// ARM/DISARM is by PROCESSING ORDER, never by the transition's own `ts` field (found
+// live 2026-07-11: session 75F2029A-B335-484E-92FE-BE5E18D8A0E3 logged 14 clean beats
+// then one stop — nothing after — yet still got a false "SESSION DIED" wake). Root
+// cause: each hook stamps `ts` INSIDE its own short-lived python3 subprocess at POST
+// time, not at the tool/turn-completion moment, and this box runs many concurrent
+// sessions (subprocess-spawn jitter is real, not theoretical — hundreds of beats per
+// hour). Under load a `beat`'s subprocess can be scheduled late enough that its `ts`
+// numerically exceeds a `stop` recorded afterward, even though the stop was the LAST
+// thing this source actually processed for that session. Comparing `stop >= beatTs`
+// trusted that client clock and was wrong. `armed` is a plain boolean flipped by
+// `record()` call order (this process's own synchronous event loop — no client clock
+// involved): a `beat` arms, a `stop` disarms, unconditionally. `checkDeaths` only ever
+// fires for a session that is currently armed.
 
 import type { SessionRecord, SessionSource, SessionTransition, SourceEvent } from "./types.ts";
 
@@ -37,8 +51,11 @@ export interface AuthoritativeStatusOptions {
 }
 
 export class AuthoritativeStatusSource implements SessionSource {
-  private readonly stops = new Map<string, number>(); // sessionId → last authoritative stop ts
-  private readonly beats = new Map<string, number>(); // sessionId → last heartbeat ts
+  private readonly stops = new Map<string, number>(); // sessionId → last authoritative stop ts (status-override only)
+  private readonly beats = new Map<string, number>(); // sessionId → last heartbeat ts (hang-window timing only)
+  // sessionId → currently mid-turn (a beat was processed with no stop processed since).
+  // Arrival/processing-order truth, deliberately NOT derived from `ts` — see header note.
+  private readonly armed = new Set<string>();
   private readonly deadFlagged = new Set<string>(); // emitted "dead" already (don't repeat)
   private readonly listeners = new Set<(event: SourceEvent) => void>();
   private readonly hangMs: number;
@@ -82,6 +99,10 @@ export class AuthoritativeStatusSource implements SessionSource {
     const { sessionId, event, ts } = transition;
     if (event === "stop") {
       this.stops.set(sessionId, ts);
+      // Authoritative and unconditional: the turn ended cleanly, so death-detection
+      // disarms NOW regardless of what `ts` says (see header note — `ts` is not trusted
+      // for ordering). Subsequent beat-silence is expected idle, not a hang.
+      this.armed.delete(sessionId);
       const snapshot = this.snapshot();
       for (const listener of this.listeners) {
         listener({ kind: "sessions", sessions: snapshot });
@@ -90,10 +111,13 @@ export class AuthoritativeStatusSource implements SessionSource {
       return;
     }
     if (event === "beat") {
-      // A beat means the session is alive and working. Track it, un-flag any prior death
-      // (resurrected), and drop a stale stop override (it resumed). No snapshot re-emit:
-      // liveness isn't a status flip — the journal already derives "working".
+      // A beat means the session is alive and working. Track it, (re-)arm death
+      // detection — the first beat after a stop means a fresh turn started — un-flag
+      // any prior death (resurrected), and drop a stale stop override (it resumed). No
+      // snapshot re-emit: liveness isn't a status flip — the journal already derives
+      // "working".
       this.beats.set(sessionId, ts);
+      this.armed.add(sessionId);
       this.deadFlagged.delete(sessionId);
       const stop = this.stops.get(sessionId);
       if (stop != null && ts > stop) this.stops.delete(sessionId);
@@ -109,12 +133,12 @@ export class AuthoritativeStatusSource implements SessionSource {
       if (now - beatTs > BEAT_PRUNE_MS) {
         this.beats.delete(sessionId);
         this.deadFlagged.delete(sessionId);
+        this.armed.delete(sessionId);
         continue;
       }
       if (this.deadFlagged.has(sessionId)) continue;
+      if (!this.armed.has(sessionId)) continue; // disarmed by a stop — cleanly idle, not dead
       if (now - beatTs <= this.hangMs) continue; // still within the alive window
-      const stop = this.stops.get(sessionId) ?? 0;
-      if (stop >= beatTs) continue; // ended cleanly after its last beat — not dead
       // Was working, went silent, never said stop → crashed or hung mid-turn.
       this.deadFlagged.add(sessionId);
       const transition: SessionTransition = { sessionId, event: "dead", ts: beatTs };
