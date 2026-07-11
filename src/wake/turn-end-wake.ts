@@ -72,14 +72,31 @@ export type Card = {
   ticket?: number;
   source?: string;
   repo?: string;
+  /** The subject session's zmx LANE (harness-agnostic, the routing + identity key). */
+  zmxSession?: string;
+  /** The subject session's harness-native id (the conversation → prose/journal lookup). */
+  harnessSessionId?: string;
 };
+
+/**
+ * A COMPACT identity tail welded to the card line: `· zmx:<lane> · sid:<harnessSessionId>`.
+ * The lane is the primary, normalized key; the harness id points at the actual work. This
+ * is what makes digging into a signal one lookup: card's zmx → Podium record →
+ * harnessSessionId → `prose session <id>` + `zmx history/zmx-submit <lane>`. Omitted
+ * entirely when neither is known (a card about an unresolved session).
+ */
+function identityTail(c: Card): string {
+  const zmx = c.zmxSession ? ` · zmx:${c.zmxSession}` : "";
+  const sid = c.harnessSessionId ? ` · sid:${c.harnessSessionId}` : "";
+  return `${zmx}${sid}`;
+}
 
 function describeCard(c: Card): string {
   const val = c.value !== undefined && c.value !== null && c.value !== "" ? ` = ${c.value}${c.unit ? " " + c.unit : ""}` : "";
   const tk = c.ticket !== undefined && c.ticket !== null ? ` ticket #${c.ticket}` : "";
   const src = c.source ? ` · via ${c.source}` : "";
   const note = c.note ? ` — ${c.note}` : "";
-  return `⚡ ${c.name}${val} (${c.kind}${tk})${src}${note}`;
+  return `⚡ ${c.name}${val} (${c.kind}${tk})${src}${note}${identityTail(c)}`;
 }
 
 /** One submitted brief per clock period: header, one line per card, signature. */
@@ -104,7 +121,7 @@ async function zmxSessionAlive(name: string): Promise<boolean> {
 // v1 (loop-guard + backplane + dedup), the tunable smart part over the dumb Stop hook.
 // ---------------------------------------------------------------------------
 
-type SessionRecord = { sessionId: string; cwd: string; title: string | null };
+type SessionRecord = { sessionId: string; cwd: string; title: string | null; zmxSession?: string };
 type SessionTransition = { sessionId: string; event: "stop" | "beat" | "dead"; ts: number };
 
 export function shouldWakeArbiter(
@@ -233,6 +250,10 @@ export function startTurnEndWake(): { stop: () => void } {
       note: `turn ended — ${basename(session.cwd)}${session.title ? ` · ${session.title}` : ""} (${session.cwd})`,
       source: "turn-end-monitor",
       repo: "6digit-cordial",
+      // Normalized lane (primary key) + harness-native id (prose/journal lookup), carried
+      // as the compact identity tail so a signal resolves back to the actual work.
+      zmxSession: session.zmxSession,
+      harnessSessionId: session.sessionId,
     });
     console.log(`[turn-end-wake] woke arbiter for ${t.sessionId} (${label})`);
   }
@@ -249,7 +270,7 @@ export function startTurnEndWake(): { stop: () => void } {
     ws.onmessage = (event) => {
       let msg: {
         kind?: string;
-        sessions?: Array<{ sessionId: string; cwd: string; title: string | null }>;
+        sessions?: Array<{ sessionId: string; cwd: string; title: string | null; zmxSession?: string }>;
         transition?: { event?: string; sessionId?: string; ts?: number };
       };
       try {
@@ -258,8 +279,10 @@ export function startTurnEndWake(): { stop: () => void } {
         return;
       }
       if (msg.kind === "sessions" && Array.isArray(msg.sessions)) {
-        // Snapshot (on connect) + deltas — keep the map fresh so the gate has context.
-        for (const s of msg.sessions) sessions.set(s.sessionId, { sessionId: s.sessionId, cwd: s.cwd, title: s.title ?? null });
+        // Snapshot (on connect) + deltas — keep the map fresh so the gate has context and
+        // each card can carry the session's normalized zmx lane.
+        for (const s of msg.sessions)
+          sessions.set(s.sessionId, { sessionId: s.sessionId, cwd: s.cwd, title: s.title ?? null, zmxSession: s.zmxSession });
         return;
       }
       if (msg.kind === "transition" && msg.transition?.sessionId && msg.transition.event === "stop") {

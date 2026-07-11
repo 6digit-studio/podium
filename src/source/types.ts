@@ -37,6 +37,16 @@ export type SessionRole = "main" | "backplane" | "test" | "hidden" | "arbiter";
 export interface SessionRecord {
   /** Which agent harness produced this session. Load-bearing once multiple adapters fan in. */
   harness: HarnessId;
+  /**
+   * The zmx session (the terminal LANE) this agent runs inside, e.g. `supa-e0ada9e2`.
+   * The ONE identifier every harness shares — normalized, harness-agnostic, the routing
+   * + identity key. Absent until the session's first hook fire carries `$ZMX_SESSION`
+   * (a non-zmx session never gets one). Learned via /transitions, attached by the
+   * AuthoritativeStatusSource decorator; the journal projection upstream of it has no
+   * way to know the lane. Disambiguates same-cwd sessions and lets Codex/Cursor slot in
+   * as other `harness` values on the same zmx-keyed record.
+   */
+  zmxSession?: string;
   /** Node identity: the sessionId for a root, the agentId for a sub-agent. */
   sessionId: string;
   /** This record's own agentId if it is a sub-agent transcript; null for a root. */
@@ -96,6 +106,13 @@ export interface ToolEvent {
  */
 export type SessionTransition = {
   sessionId: string;
+  /**
+   * The zmx lane (`$ZMX_SESSION`, e.g. `supa-e0ada9e2`) the hook fired from, when present.
+   * Carries the harness-agnostic lane↔conversation pairing so Podium can attach it to the
+   * session's record on the first hook fire. Omitted by a non-zmx session (never empty).
+   * Ingested only; never present on an emitted "dead" transition.
+   */
+  zmxSession?: string;
   /**
    * - "stop" — a Stop hook: the turn ended cleanly (ingested).
    * - "beat" — a PostToolUse hook: a tool call FINISHED, session alive/churning (ingested).

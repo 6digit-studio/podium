@@ -17,6 +17,21 @@ describe("agent sink brief", () => {
     const brief = composeBrief([card("survivor")], 42);
     expect(brief).toContain("+42 older card(s) dropped under flood");
   });
+
+  test("card carries the compact identity tail: zmx lane (primary) + harness session id", () => {
+    const brief = composeBrief(
+      [{ name: "session-turn-end", kind: "measured", value: "koru", zmxSession: "supa-e0ada9e2", harnessSessionId: "3a46f24f-1111-2222-3333-444455556666" }],
+      0,
+    );
+    expect(brief).toContain("· zmx:supa-e0ada9e2");
+    expect(brief).toContain("· sid:3a46f24f-1111-2222-3333-444455556666");
+  });
+
+  test("a card with no session identity omits the tail entirely (no dangling separators)", () => {
+    const brief = composeBrief([card("commit_spike", 3)], 0);
+    expect(brief).not.toContain("zmx:");
+    expect(brief).not.toContain("sid:");
+  });
 });
 
 describe("turn-end gate (shouldWakeArbiter)", () => {

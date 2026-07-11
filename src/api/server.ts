@@ -359,7 +359,12 @@ export class PodiumServer {
       return error(400, "body must be JSON");
     }
     if (body == null || typeof body !== "object") return error(400, "body must be an object");
-    const { sessionId, event, ts } = body as { sessionId?: unknown; event?: unknown; ts?: unknown };
+    const { sessionId, event, ts, zmxSession } = body as {
+      sessionId?: unknown;
+      event?: unknown;
+      ts?: unknown;
+      zmxSession?: unknown;
+    };
     if (typeof sessionId !== "string" || sessionId === "") return error(400, "sessionId (non-empty string) is required");
     if (event !== "stop" && event !== "beat" && event !== "tool-start") {
       return error(400, 'event must be "stop", "beat", or "tool-start"');
@@ -367,12 +372,16 @@ export class PodiumServer {
     // ts is advisory — a missing/garbage clock from a dumb hook must not reject the
     // signal, so fall back to server-now. (The hook sends epoch ms.)
     const at = typeof ts === "number" && Number.isFinite(ts) && ts > 0 ? ts : Date.now();
+    // zmxSession is the harness-agnostic lane the hook fired from — carry it through so the
+    // source can attach it to this session's record. Optional (a non-zmx session omits it);
+    // ignore a non-string/empty value rather than reject the whole signal (stay fail-safe).
+    const lane = typeof zmxSession === "string" && zmxSession !== "" ? zmxSession : undefined;
     // This ingest was a silent no-op for every session from 00:15 to 06:xx on 2026-07-11
     // (a hook stdin bug — see podium-turn-signal.sh) and NOTHING here logged it, so the
     // outage was invisible from this end too. One line per transition, unconditionally —
     // ingest volume is one line per turn-end/heartbeat, cheap enough to always log.
-    console.error(`[podium] transition ingested: sessionId=${sessionId} event=${event}`);
-    this.onTransition({ sessionId, event, ts: at });
+    console.error(`[podium] transition ingested: sessionId=${sessionId} event=${event}${lane ? ` zmx=${lane}` : ""}`);
+    this.onTransition({ sessionId, event, ts: at, ...(lane ? { zmxSession: lane } : {}) });
     return json({ ok: true });
   }
 

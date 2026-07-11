@@ -67,6 +67,11 @@ export interface AuthoritativeStatusOptions {
 
 export class AuthoritativeStatusSource implements SessionSource {
   private readonly stops = new Map<string, number>(); // sessionId → last authoritative stop ts (status-override only)
+  // sessionId → the zmx LANE it runs inside (learned from any transition that carries it).
+  // Harness-agnostic identity: normalize every session onto its lane so signals/cards key
+  // on an id that survives the harness (Claude today; Codex/Cursor later) and resolves back
+  // to the actual work. The journal projection can't know the lane; the hook carries it.
+  private readonly zmxBySession = new Map<string, string>();
   private readonly beats = new Map<string, number>(); // sessionId → last heartbeat ts (hang-window timing only)
   // sessionId → currently mid-turn (a beat was processed with no stop processed since).
   // Arrival/processing-order truth, deliberately NOT derived from `ts` — see header note.
@@ -114,7 +119,11 @@ export class AuthoritativeStatusSource implements SessionSource {
 
   /** Record an authoritative transition ("stop", "beat", or "tool-start"). "dead" is emitted, not ingested. */
   record(transition: SessionTransition): void {
-    const { sessionId, event, ts } = transition;
+    const { sessionId, event, ts, zmxSession } = transition;
+    // Learn the lane on ANY carrying transition (stop/beat/tool-start all fire the hook),
+    // independent of event. Once known it sticks — the pairing is stable for the session's
+    // life. This is what puts `zmxSession` on the /sessions record (via apply()).
+    if (zmxSession != null && zmxSession !== "") this.zmxBySession.set(sessionId, zmxSession);
     if (event === "stop") {
       this.stops.set(sessionId, ts);
       // Authoritative and unconditional: the turn ended cleanly, so death-detection
@@ -178,15 +187,21 @@ export class AuthoritativeStatusSource implements SessionSource {
     }
   }
 
-  /** Apply the recency-gated stop override to one record. */
+  /**
+   * Decorate one record: attach the learned zmx lane, then apply the recency-gated stop
+   * override. The lane is harness-agnostic identity that the journal projection can't know,
+   * so it's stamped here on every snapshot (not just when a stop override is active).
+   */
   private apply(session: SessionRecord): SessionRecord {
+    const lane = this.zmxBySession.get(session.sessionId);
+    const withLane = lane != null ? { ...session, zmxSession: lane } : session;
     const stopTs = this.stops.get(session.sessionId);
-    if (stopTs == null) return session;
+    if (stopTs == null) return withLane;
     if (session.lastActivity > stopTs) {
       this.stops.delete(session.sessionId);
-      return session;
+      return withLane;
     }
-    return { ...session, status: "idle", working: false };
+    return { ...withLane, status: "idle", working: false };
   }
 
   private decorate(event: SourceEvent): SourceEvent {
