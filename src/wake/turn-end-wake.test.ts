@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { composeBrief, shouldWakeArbiter, type Card } from "./turn-end-wake";
+import { composeBrief, extractLastAssistantFromProseText, shouldWakeArbiter, type Card } from "./turn-end-wake";
 
 const card = (name: string, value?: number | string): Card => ({ name, kind: "measured", value });
 
@@ -31,6 +31,53 @@ describe("agent sink brief", () => {
     const brief = composeBrief([card("commit_spike", 3)], 0);
     expect(brief).not.toContain("zmx:");
     expect(brief).not.toContain("sid:");
+  });
+});
+
+describe("enriched card — last assistant message rides below the header", () => {
+  test("with-tail: the RAW last message surfaces IN FULL in the delivered brief", () => {
+    const msg = "All five war-room branches are clean, each exactly +1/-0.\n\nQuestion: should I merge them now, or wait for review?";
+    const brief = composeBrief(
+      [{ name: "session-turn-end", kind: "measured", value: "koru", zmxSession: "supa-e0ada9e2", harnessSessionId: "abc", lastMessage: msg }],
+      0,
+    );
+    // Header still present…
+    expect(brief).toContain("⚡ session-turn-end = koru (measured)");
+    expect(brief).toContain("· zmx:supa-e0ada9e2");
+    // …and the last message is delivered verbatim, in full (multi-line, no truncation).
+    expect(brief).toContain("↳ last message ⤵");
+    expect(brief).toContain(msg);
+    expect(brief).toContain("should I merge them now, or wait for review?");
+  });
+
+  test("fallback-no-tail: a card without lastMessage renders cleanly, no marker", () => {
+    const brief = composeBrief(
+      [{ name: "session-turn-end", kind: "measured", value: "koru", zmxSession: "supa-e0ada9e2", harnessSessionId: "abc" }],
+      0,
+    );
+    expect(brief).toContain("⚡ session-turn-end = koru (measured)");
+    expect(brief).not.toContain("↳ last message");
+  });
+});
+
+describe("extractLastAssistantFromProseText", () => {
+  const proseText = (role: string, content: string) =>
+    `=== Claude Code session abc (13s ago, last message 2026-07-12T13:19:27.343Z) ===\n` +
+    `# full id:  abc-full\n# path:     /x/abc.jsonl\n# entry:    cli\n# messages: 1 of 10 (tail 1)\n\n` +
+    `[2026-07-12T13:19:27.343Z] ${role}:\n${content}\n`;
+
+  test("pulls the raw assistant content out of prose's --turns 1 --json text", () => {
+    const out = extractLastAssistantFromProseText(proseText("ASSISTANT", "Done — committed and pushed.\nReady for the next slice."));
+    expect(out).toBe("Done — committed and pushed.\nReady for the next slice.");
+  });
+
+  test("returns null when the last message was NOT the assistant (no tail)", () => {
+    expect(extractLastAssistantFromProseText(proseText("USER", "please fix the parser"))).toBeNull();
+  });
+
+  test("returns null on empty/malformed text (graceful fallback, never a throw)", () => {
+    expect(extractLastAssistantFromProseText("")).toBeNull();
+    expect(extractLastAssistantFromProseText("garbage with no message block")).toBeNull();
   });
 });
 

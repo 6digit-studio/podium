@@ -59,6 +59,12 @@ const CLAMP_MAX_PENDING = 200;
 // Per-session wake de-dup — a session that ends turns rapidly must not spam the Arbiter.
 const WAKE_DEDUP_MS = Number.parseInt(process.env.CORDIAL_TURN_WAKE_DEDUP_MS ?? "120000", 10);
 
+// The prose CLI reads the last assistant message off the session journal for us — we do NOT
+// reinvent journal parsing (bare `prose`, resolved on PATH exactly like `zmx`; overridable).
+const PROSE_BIN = process.env.CORDIAL_PROSE_BIN ?? "prose";
+// A hung prose must never wedge the wake service; a slow read just means no tail this card.
+const PROSE_READ_TIMEOUT_MS = Number.parseInt(process.env.CORDIAL_PROSE_READ_TIMEOUT_MS ?? "8000", 10);
+
 // ---------------------------------------------------------------------------
 // Card — the minimal shape the brief needs (a subset of cordial's StoredFiring).
 // The turn-end monitor is the only producer, so we set exactly these fields.
@@ -76,6 +82,13 @@ export type Card = {
   zmxSession?: string;
   /** The subject session's harness-native id (the conversation → prose/journal lookup). */
   harnessSessionId?: string;
+  /**
+   * The subject session's LAST ASSISTANT MESSAGE, RAW and in full — the peek at WHAT was
+   * said so the Arbiter can classify the turn (done vs a prose question vs blocked) WITHOUT
+   * a separate zmx-history/journal read. Attached by the engine (see `readLastAssistantMessage`),
+   * never by the dumb Stop hook. Omitted when the journal isn't written yet (graceful fallback).
+   */
+  lastMessage?: string;
 };
 
 /**
@@ -96,7 +109,12 @@ function describeCard(c: Card): string {
   const tk = c.ticket !== undefined && c.ticket !== null ? ` ticket #${c.ticket}` : "";
   const src = c.source ? ` · via ${c.source}` : "";
   const note = c.note ? ` — ${c.note}` : "";
-  return `⚡ ${c.name}${val} (${c.kind}${tk})${src}${note}${identityTail(c)}`;
+  const header = `⚡ ${c.name}${val} (${c.kind}${tk})${src}${note}${identityTail(c)}`;
+  // The last assistant message rides BELOW the card header, VERBATIM and IN FULL (no
+  // truncation) — the peek that lets the Arbiter classify done/blocked/asked-a-question
+  // without a separate read. Omitted entirely when unavailable (journal not yet written).
+  const said = c.lastMessage ? `\n    ↳ last message ⤵\n${c.lastMessage}` : "";
+  return `${header}${said}`;
 }
 
 /** One submitted brief per clock period: header, one line per card, signature. */
@@ -114,6 +132,69 @@ async function zmxSessionAlive(name: string): Promise<boolean> {
     throw new Error(`zmx list exited ${proc.exitCode}: ${(await new Response(proc.stderr).text()).trim()}`);
   }
   return out.split("\n").some((l) => l.trim().startsWith(`name=${name}\t`) || l.trim() === `name=${name}`);
+}
+
+// ---------------------------------------------------------------------------
+// Last-assistant-message enrichment — the peek that lets the Arbiter classify a
+// turn WITHOUT a separate zmx-history read. We lean on prose (which already extracts
+// last messages from journals) rather than re-parsing JSONL here.
+// ---------------------------------------------------------------------------
+
+/**
+ * Pull the RAW last assistant message out of `prose session … --turns 1 --json`'s `.text`.
+ * prose renders `<header block>\n\n[<iso>] <ROLE>:\n<verbatim content>`; with `--turns 1`
+ * there is exactly one message block after the header's blank line. Returns null when the
+ * last message wasn't the assistant (user/tool tail) or the shape isn't what we expect —
+ * a null here just means "ship the card without a tail" (graceful fallback), never a throw.
+ */
+export function extractLastAssistantFromProseText(text: string): string | null {
+  if (!text) return null;
+  const marker = text.match(/\n\n\[[^\]\n]+\] ([A-Z]+):\n/);
+  if (!marker || marker.index === undefined) return null;
+  if (marker[1] !== "ASSISTANT") return null; // last message wasn't the assistant → no tail
+  const content = text.slice(marker.index + marker[0].length).replace(/\n+$/, "");
+  return content.length > 0 ? content : null;
+}
+
+/**
+ * The subject session's last assistant message, RAW and in full — shells to prose (a
+ * pure verbatim read, no LLM), never touching journal internals ourselves. Returns null on
+ * ANY failure (no journal yet, prose missing, timeout, unexpected shape) so a card always
+ * ships — enrichment is best-effort, never a gate.
+ *
+ * SUMMARIZER SEAM — a future optional LLM-summarize layer slots in RIGHT HERE, wrapping the
+ * raw return: `return summarize ? await summarize(raw) : raw`. When added it must DE-WATER
+ * ONLY — compress length, drop nothing meaningful. It must NEVER pre-chew judgment or decide
+ * relevance: whether a session is done, blocked, or asking a question stays the ARBITER's
+ * call, made on the (de-watered) words. Ship RAW now — start with just the last message.
+ */
+export async function readLastAssistantMessage(harnessSessionId: string): Promise<string | null> {
+  if (!harnessSessionId) return null;
+  try {
+    const proc = spawn([PROSE_BIN, "session", harnessSessionId, "--turns", "1", "--json"], { stdout: "pipe", stderr: "pipe" });
+    const timer = setTimeout(() => {
+      try {
+        proc.kill();
+      } catch {
+        /* already exited */
+      }
+    }, PROSE_READ_TIMEOUT_MS);
+    const out = await new Response(proc.stdout).text();
+    const code = await proc.exited;
+    clearTimeout(timer);
+    if (code !== 0) return null;
+    let json: { text?: string };
+    try {
+      json = JSON.parse(out);
+    } catch {
+      return null;
+    }
+    if (!json.text) return null;
+    const raw = extractLastAssistantFromProseText(json.text);
+    return raw; // ← summarizer seam: wrap `raw` here when the de-watering layer lands
+  } catch {
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -231,8 +312,8 @@ export function startTurnEndWake(): { stop: () => void } {
     }
   }
 
-  // --- the turn-end monitor (gate → push) ---
-  function onTransition(t: SessionTransition): void {
+  // --- the turn-end monitor (gate → enrich → push) ---
+  async function onTransition(t: SessionTransition): Promise<void> {
     if (t.event !== "stop") return;
     const session = sessions.get(t.sessionId);
     const arbiterClaudeId = readArbiterMarker()?.claudeSessionId ?? null; // live loop-guard identity
@@ -241,8 +322,14 @@ export function startTurnEndWake(): { stop: () => void } {
       console.log(`[turn-end-wake] ${t.sessionId} — not waking: ${why}`);
       return;
     }
+    // Mark the dedup BEFORE the async prose read — otherwise two rapid stops both slip the
+    // gate while the first is still reading. Identity/gating is decided here, synchronously.
     lastWokeForSession.set(t.sessionId, t.ts);
     const label = session.title ?? basename(session.cwd);
+    // Enrich the DUMB Stop signal HERE in the engine: attach the RAW last assistant message
+    // so the card can be classified without a separate read. Best-effort — a null (journal
+    // not yet written, no journal for this session) just ships the card WITHOUT the tail.
+    const lastMessage = (await readLastAssistantMessage(session.sessionId)) ?? undefined;
     push({
       name: "session-turn-end",
       kind: "measured",
@@ -254,8 +341,9 @@ export function startTurnEndWake(): { stop: () => void } {
       // as the compact identity tail so a signal resolves back to the actual work.
       zmxSession: session.zmxSession,
       harnessSessionId: session.sessionId,
+      lastMessage,
     });
-    console.log(`[turn-end-wake] woke arbiter for ${t.sessionId} (${label})`);
+    console.log(`[turn-end-wake] woke arbiter for ${t.sessionId} (${label})${lastMessage ? " (+last message)" : ""}`);
   }
 
   // --- the Podium connection (parallels death-wake: raw WS to standalone :7878) ---
@@ -286,7 +374,9 @@ export function startTurnEndWake(): { stop: () => void } {
         return;
       }
       if (msg.kind === "transition" && msg.transition?.sessionId && msg.transition.event === "stop") {
-        onTransition({ sessionId: String(msg.transition.sessionId), event: "stop", ts: typeof msg.transition.ts === "number" ? msg.transition.ts : Date.now() });
+        // Fire-and-forget: the enrichment (prose read) is async; the push lands when it
+        // returns. The spool + buffer tolerate the loose ordering under rapid transitions.
+        void onTransition({ sessionId: String(msg.transition.sessionId), event: "stop", ts: typeof msg.transition.ts === "number" ? msg.transition.ts : Date.now() });
       }
     };
     ws.onclose = () => {
