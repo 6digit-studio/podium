@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { composeBrief, extractLastAssistantFromProseText, shouldWakeArbiter, type Card } from "./turn-end-wake";
+import { afterEach, describe, expect, test } from "bun:test";
+import { compressLastAssistantMessage, composeBrief, extractLastAssistantFromProseText, shouldWakeArbiter, type Card } from "./turn-end-wake";
 
 const card = (name: string, value?: number | string): Card => ({ name, kind: "measured", value });
 
@@ -78,6 +78,133 @@ describe("extractLastAssistantFromProseText", () => {
   test("returns null on empty/malformed text (graceful fallback, never a throw)", () => {
     expect(extractLastAssistantFromProseText("")).toBeNull();
     expect(extractLastAssistantFromProseText("garbage with no message block")).toBeNull();
+  });
+});
+
+describe("compressLastAssistantMessage — local-LLM de-watering, raw is the floor", () => {
+  const realFetch = globalThis.fetch;
+  const savedEnv: Record<string, string | undefined> = {
+    SIGNAL_COMPRESS_URL: process.env.SIGNAL_COMPRESS_URL,
+    SIGNAL_COMPRESS_MODEL: process.env.SIGNAL_COMPRESS_MODEL,
+    SIGNAL_COMPRESS_TIMEOUT_MS: process.env.SIGNAL_COMPRESS_TIMEOUT_MS,
+    SIGNAL_COMPRESS_DISABLE: process.env.SIGNAL_COMPRESS_DISABLE,
+  };
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  // A fake completions endpoint that echoes whatever `content` we hand it, and records the
+  // request so we can assert what was sent (model, and the RAW message as the user content).
+  const chatServer = (content: string, opts: { status?: number } = {}) => {
+    const seen: { url?: string; body?: any } = {};
+    globalThis.fetch = (async (url: any, init: any) => {
+      seen.url = String(url);
+      seen.body = JSON.parse(String(init?.body ?? "{}"));
+      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+        status: opts.status ?? 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    return seen;
+  };
+
+  const raw =
+    "I went through all five war-room branches and each one is clean, exactly +1/-0, tests green across the board after the rebase.\n\n" +
+    "Want me to write the registry spec next, or land these merges first?";
+
+  test("compressed-happy-path: the LLM's de-watered gist replaces the raw on the card", async () => {
+    const compressed = "Reviewed five war-room branches; all clean (+1/-0) and green after rebase.\nWant me to write the registry spec next, or land these merges first?";
+    const seen = chatServer(compressed);
+    const out = await compressLastAssistantMessage(raw);
+    expect(out).toBe(compressed);
+    // The RAW message is what we hand the model to de-water (user turn), not a pre-chewed one.
+    const userTurn = seen.body.messages.find((m: any) => m.role === "user");
+    expect(userTurn.content).toBe(raw);
+  });
+
+  test("verbatim-final-ask: the final question survives compression word-for-word", async () => {
+    // The model is instructed to keep the ask verbatim; assert the exact question rides through
+    // the card unchanged (the actionable bit must never be paraphrased away).
+    const compressed = "Reviewed five war-room branches; all clean and green.\nWant me to write the registry spec next, or land these merges first?";
+    chatServer(compressed);
+    const out = await compressLastAssistantMessage(raw);
+    expect(out).toContain("Want me to write the registry spec next, or land these merges first?");
+  });
+
+  test("configurable endpoint + model are honored (no magic URL hardcoded)", async () => {
+    process.env.SIGNAL_COMPRESS_URL = "http://localhost:9999/v1/chat/completions";
+    process.env.SIGNAL_COMPRESS_MODEL = "google/gemma-4-12b";
+    const seen = chatServer("gist.");
+    await compressLastAssistantMessage(raw);
+    expect(seen.url).toBe("http://localhost:9999/v1/chat/completions");
+    expect(seen.body.model).toBe("google/gemma-4-12b");
+  });
+
+  test("fallback-on-error: a non-2xx response falls back to the RAW message", async () => {
+    chatServer("ignored", { status: 500 });
+    const out = await compressLastAssistantMessage(raw);
+    expect(out).toBe(raw);
+  });
+
+  test("fallback-on-unreachable: fetch throwing (endpoint down) falls back to the RAW message", async () => {
+    globalThis.fetch = (async () => {
+      throw new Error("ECONNREFUSED");
+    }) as unknown as typeof fetch;
+    const out = await compressLastAssistantMessage(raw);
+    expect(out).toBe(raw);
+  });
+
+  test("fallback-on-garbage: an empty/malformed completion falls back to the RAW message", async () => {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ choices: [{ message: { content: "" } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as unknown as typeof fetch;
+    const out = await compressLastAssistantMessage(raw);
+    expect(out).toBe(raw);
+  });
+
+  test("fallback-on-timeout: a hung endpoint aborts and falls back to the RAW message", async () => {
+    process.env.SIGNAL_COMPRESS_TIMEOUT_MS = "40";
+    // Honor the abort signal — reject when the timeout fires, exactly like a real aborted fetch.
+    globalThis.fetch = ((_url: any, init: any) =>
+      new Promise((_resolve, reject) => {
+        const signal: AbortSignal | undefined = init?.signal;
+        signal?.addEventListener("abort", () => reject(new Error("The operation was aborted.")));
+      })) as unknown as typeof fetch;
+    const started = Date.now();
+    const out = await compressLastAssistantMessage(raw);
+    // Fell back to raw, and did so promptly (near the timeout, not hanging indefinitely).
+    expect(out).toBe(raw);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  test("disable switch: SIGNAL_COMPRESS_DISABLE=1 ships raw without ever calling the LLM", async () => {
+    process.env.SIGNAL_COMPRESS_DISABLE = "1";
+    let called = false;
+    globalThis.fetch = (async () => {
+      called = true;
+      return new Response("{}");
+    }) as unknown as typeof fetch;
+    const out = await compressLastAssistantMessage(raw);
+    expect(out).toBe(raw);
+    expect(called).toBe(false);
+  });
+
+  test("empty input short-circuits to raw (no LLM call for an empty message)", async () => {
+    let called = false;
+    globalThis.fetch = (async () => {
+      called = true;
+      return new Response("{}");
+    }) as unknown as typeof fetch;
+    expect(await compressLastAssistantMessage("")).toBe("");
+    expect(await compressLastAssistantMessage("   ")).toBe("   ");
+    expect(called).toBe(false);
   });
 });
 

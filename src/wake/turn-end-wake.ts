@@ -65,6 +65,75 @@ const PROSE_BIN = process.env.CORDIAL_PROSE_BIN ?? "prose";
 // A hung prose must never wedge the wake service; a slow read just means no tail this card.
 const PROSE_READ_TIMEOUT_MS = Number.parseInt(process.env.CORDIAL_PROSE_READ_TIMEOUT_MS ?? "8000", 10);
 
+// Local-LLM compression endpoint (OpenAI-compatible, e.g. LM Studio). NO magic URL is baked
+// in — endpoint AND model are env-configurable; the defaults just point at a locally-loaded
+// small-and-fast model. Read at CALL time (not module load) so a re-config takes effect and
+// so tests can vary them per case.
+const DEFAULT_COMPRESS_URL = "http://localhost:1234/v1/chat/completions";
+const DEFAULT_COMPRESS_MODEL = "gemma-4-e4b-it";
+const DEFAULT_COMPRESS_TIMEOUT_MS = 4000;
+
+// The compressor is a DE-WATERER, nothing more. This prompt bakes the doctrine in explicitly:
+// state WHAT was said tersely, keep the final ask VERBATIM, and NEVER judge/rank/filter — the
+// taste call (done vs blocked vs asking) belongs to the Arbiter, made on these faithful words.
+const COMPRESS_PROMPT = `You compress a coding agent's last message into a lean gist for a supervisor to triage. You DE-WATER ONLY.
+
+Your entire job: state, tersely and faithfully, WHAT the message said. Output two things:
+1. A 1-2 sentence GIST of what was said — strip filler, preamble, restated context, and decoration; keep the substance.
+2. If the message contains an explicit ask or question directed at the reader (e.g. "want me to write the registry spec?"), reproduce that ask/question VERBATIM — word for word, unchanged — on its own line. Never paraphrase it away. If there is no such ask, omit this.
+
+HARD RULES — this is doctrine:
+- DE-WATER ONLY. You must NEVER judge, rank, filter, or decide what is important, relevant, done, blocked, or urgent. Whether this turn matters is NOT your call — that is the reader's judgment, made on your faithful words. If catching it needs taste, that is the reader's call, not yours.
+- Preserve the final ask/question VERBATIM. The actionable bit must survive exactly as written.
+- No hallucination. State only what is actually in the message. If the message has no clear content, say exactly "No clear content." — do not invent.
+- Output ONLY the gist and (if present) the verbatim ask. No headers, no labels, no preamble, no commentary about what you are doing.`;
+
+/**
+ * DE-WATER the raw last assistant message through a local LLM (OpenAI-compatible chat
+ * completion) down to a terse gist + the verbatim final ask. This is best-effort compression
+ * layered ON TOP of the raw message: the raw is the FLOOR. On ANY failure — endpoint
+ * unreachable, non-2xx, timeout, malformed/empty response — we return the RAW message
+ * unchanged (never worse than shipping the full message, never a throw, never a block).
+ *
+ * Endpoint/model/timeout are env-configurable (SIGNAL_COMPRESS_URL / SIGNAL_COMPRESS_MODEL /
+ * SIGNAL_COMPRESS_TIMEOUT_MS); set SIGNAL_COMPRESS_DISABLE=1 to skip the LLM entirely and
+ * always ship raw.
+ */
+export async function compressLastAssistantMessage(raw: string): Promise<string> {
+  if (process.env.SIGNAL_COMPRESS_DISABLE === "1") return raw;
+  if (!raw || !raw.trim()) return raw;
+  const url = process.env.SIGNAL_COMPRESS_URL ?? DEFAULT_COMPRESS_URL;
+  const model = process.env.SIGNAL_COMPRESS_MODEL ?? DEFAULT_COMPRESS_MODEL;
+  const timeoutMs = Number.parseInt(process.env.SIGNAL_COMPRESS_TIMEOUT_MS ?? String(DEFAULT_COMPRESS_TIMEOUT_MS), 10);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        temperature: 0,
+        messages: [
+          { role: "system", content: COMPRESS_PROMPT },
+          { role: "user", content: raw },
+        ],
+      }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) return raw; // non-2xx (model not loaded, bad request…) → raw is the floor
+    const json = (await resp.json()) as { choices?: Array<{ message?: { content?: unknown } }> };
+    const out = json?.choices?.[0]?.message?.content;
+    if (typeof out !== "string" || !out.trim()) return raw; // empty/garbage shape → raw
+    return out.trim();
+  } catch {
+    // Unreachable endpoint, abort (timeout), network error, unparseable body — all → raw.
+    return raw;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Card — the minimal shape the brief needs (a subset of cordial's StoredFiring).
 // The turn-end monitor is the only producer, so we set exactly these fields.
@@ -83,10 +152,14 @@ export type Card = {
   /** The subject session's harness-native id (the conversation → prose/journal lookup). */
   harnessSessionId?: string;
   /**
-   * The subject session's LAST ASSISTANT MESSAGE, RAW and in full — the peek at WHAT was
-   * said so the Arbiter can classify the turn (done vs a prose question vs blocked) WITHOUT
-   * a separate zmx-history/journal read. Attached by the engine (see `readLastAssistantMessage`),
-   * never by the dumb Stop hook. Omitted when the journal isn't written yet (graceful fallback).
+   * The subject session's LAST ASSISTANT MESSAGE, DE-WATERED — a terse gist plus the final
+   * ask/question kept verbatim — the peek at WHAT was said so the Arbiter can classify the
+   * turn (done vs a prose question vs blocked) WITHOUT a separate zmx-history/journal read.
+   * Compressed by a local LLM at the engine (see `readLastAssistantMessage` →
+   * `compressLastAssistantMessage`), never by the dumb Stop hook. Falls back to the RAW,
+   * full message if the LLM is unreachable/errors/times out, and is omitted entirely when the
+   * journal isn't written yet — both graceful fallbacks, the raw is always the floor. The full
+   * raw message stays reachable to the Arbiter via prose/journal on demand.
    */
   lastMessage?: string;
 };
@@ -110,9 +183,10 @@ function describeCard(c: Card): string {
   const src = c.source ? ` · via ${c.source}` : "";
   const note = c.note ? ` — ${c.note}` : "";
   const header = `⚡ ${c.name}${val} (${c.kind}${tk})${src}${note}${identityTail(c)}`;
-  // The last assistant message rides BELOW the card header, VERBATIM and IN FULL (no
-  // truncation) — the peek that lets the Arbiter classify done/blocked/asked-a-question
-  // without a separate read. Omitted entirely when unavailable (journal not yet written).
+  // The last assistant message rides BELOW the card header — DE-WATERED (gist + verbatim final
+  // ask) when the local LLM compressed it, or the RAW full message on fallback — the peek that
+  // lets the Arbiter classify done/blocked/asked-a-question without a separate read. Omitted
+  // entirely when unavailable (journal not yet written).
   const said = c.lastMessage ? `\n    ↳ last message ⤵\n${c.lastMessage}` : "";
   return `${header}${said}`;
 }
@@ -162,11 +236,12 @@ export function extractLastAssistantFromProseText(text: string): string | null {
  * ANY failure (no journal yet, prose missing, timeout, unexpected shape) so a card always
  * ships — enrichment is best-effort, never a gate.
  *
- * SUMMARIZER SEAM — a future optional LLM-summarize layer slots in RIGHT HERE, wrapping the
- * raw return: `return summarize ? await summarize(raw) : raw`. When added it must DE-WATER
- * ONLY — compress length, drop nothing meaningful. It must NEVER pre-chew judgment or decide
- * relevance: whether a session is done, blocked, or asking a question stays the ARBITER's
- * call, made on the (de-watered) words. Ship RAW now — start with just the last message.
+ * SUMMARIZER SEAM (now filled) — the raw message is DE-WATERED through a local LLM
+ * (`compressLastAssistantMessage`) into a terse gist + the verbatim final ask before it rides
+ * on the card. The compression is best-effort ON TOP of the raw: if the LLM is unreachable,
+ * errors, times out, or returns garbage, we fall straight back to the RAW message (the floor).
+ * De-watering ONLY — it never pre-chews judgment or decides relevance: whether a session is
+ * done, blocked, or asking a question stays the ARBITER's call, made on the (de-watered) words.
  */
 export async function readLastAssistantMessage(harnessSessionId: string): Promise<string | null> {
   if (!harnessSessionId) return null;
@@ -191,7 +266,9 @@ export async function readLastAssistantMessage(harnessSessionId: string): Promis
     }
     if (!json.text) return null;
     const raw = extractLastAssistantFromProseText(json.text);
-    return raw; // ← summarizer seam: wrap `raw` here when the de-watering layer lands
+    if (raw == null) return null;
+    // ← summarizer seam, filled: de-water through the local LLM; raw is the floor on failure.
+    return await compressLastAssistantMessage(raw);
   } catch {
     return null;
   }
