@@ -14,14 +14,48 @@
 
 import { spawn } from "bun";
 import { readArbiterMarker } from "./arbiter-marker";
+import { lastPlannedExit } from "./planned-exit";
 
 const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
 // The zmx-submit wrapper (self-discovers ZMX_DIR in bash, so a launchd child works).
 const ZMX_SUBMIT = "/Users/larsde/src/6digit-cordial/src/bun/zmx-submit";
 const RECONNECT_MS = 3000;
 const WAKE_DEDUP_MS = 300_000; // don't re-wake for the same dead session within 5 min
+// A recycle stamps the planned-exit ledger immediately before killing its TUI; the death
+// shows up on Podium within seconds. 120s is a wide grace so a slow death-detect still lands
+// inside the window, while a real crash (which never stamps) is never masked.
+const PLANNED_EXIT_WINDOW_MS = 120_000;
 
 const lastWoke = new Map<string, number>();
+
+/**
+ * Pure decision: given a dead session, should we wake the Arbiter? Extracted so the guards
+ * are unit-testable (mirrors turn-end-wake's shouldWakeArbiter). `plannedExitAt` is the most
+ * recent planned-exit timestamp for this session (epoch ms) or null — the caller reads the
+ * ledger and passes it in, keeping this function free of I/O.
+ */
+export function shouldWakeOnDeath(
+  deadSessionId: string,
+  arbiterClaudeId: string | null,
+  now: number,
+  lastWokeForSession: Map<string, number>,
+  plannedExitAt: number | null,
+): { wake: boolean; why: string } {
+  // Don't try to wake the Arbiter about its OWN death — it's dead; its liveness is the
+  // keeper's story (arbiter-liveness signal), not a self-delivered wake.
+  if (arbiterClaudeId != null && deadSessionId === arbiterClaudeId) {
+    return { wake: false, why: "arbiter's own session (can't self-wake)" };
+  }
+  // RECYCLE, NOT A CRASH: a planned exit stamped within the window means this silence was
+  // an intentional baton-pass (recycle killed its own TUI). Suppress — nothing died.
+  if (plannedExitAt != null && now - plannedExitAt < PLANNED_EXIT_WINDOW_MS) {
+    return { wake: false, why: "planned exit (recycle) — not a crash" };
+  }
+  if (now - (lastWokeForSession.get(deadSessionId) ?? 0) < WAKE_DEDUP_MS) {
+    return { wake: false, why: "de-duped (recent wake for this session)" };
+  }
+  return { wake: true, why: "silent death (crashed or hung)" };
+}
 
 async function wakeArbiter(deadSessionId: string): Promise<void> {
   const marker = readArbiterMarker();
@@ -29,14 +63,18 @@ async function wakeArbiter(deadSessionId: string): Promise<void> {
     console.error("[death-wake] a session died but no Arbiter is marked — nowhere to wake");
     return;
   }
-  // Don't try to wake the Arbiter about its OWN death — it's dead; its liveness is the
-  // keeper's story (arbiter-liveness signal), not a self-delivered wake.
-  if (marker.claudeSessionId != null && deadSessionId === marker.claudeSessionId) {
-    console.error(`[death-wake] the ARBITER's own session (${deadSessionId}) died — can't wake it; skipping`);
+  const now = Date.now();
+  const decision = shouldWakeOnDeath(
+    deadSessionId,
+    marker.claudeSessionId,
+    now,
+    lastWoke,
+    lastPlannedExit(deadSessionId),
+  );
+  if (!decision.wake) {
+    console.error(`[death-wake] not waking for ${deadSessionId}: ${decision.why}`);
     return;
   }
-  const now = Date.now();
-  if (now - (lastWoke.get(deadSessionId) ?? 0) < WAKE_DEDUP_MS) return;
   lastWoke.set(deadSessionId, now);
 
   const msg =
