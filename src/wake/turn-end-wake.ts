@@ -286,6 +286,7 @@ export function shouldWakeArbiter(
   session: SessionRecord | undefined,
   ts: number,
   arbiterClaudeId: string | null,
+  arbiterZmxSession: string | null,
   lastWokeForSession: Map<string, number>,
 ): { wake: boolean; why: string } {
   if (!session) return { wake: false, why: "unknown session — no context to judge" };
@@ -295,6 +296,11 @@ export function shouldWakeArbiter(
   // non-Arbiter session opened in the Arbiter's repo.
   if (arbiterClaudeId && session.sessionId === arbiterClaudeId) {
     return { wake: false, why: "arbiter's own session (loop guard)" };
+  }
+  // Harness-agnostic guard (Cursor/Composer): when claudeSessionId is null the id guard
+  // above is a no-op, but the marked zmx LANE still identifies the Arbiter's shell.
+  if (arbiterZmxSession && session.zmxSession === arbiterZmxSession) {
+    return { wake: false, why: "arbiter's own zmx lane (loop guard)" };
   }
   if (session.cwd.startsWith(VICTORIA_REPO)) return { wake: false, why: "backplane repo" };
   const last = lastWokeForSession.get(session.sessionId) ?? 0;
@@ -393,8 +399,10 @@ export function startTurnEndWake(): { stop: () => void } {
   async function onTransition(t: SessionTransition): Promise<void> {
     if (t.event !== "stop") return;
     const session = sessions.get(t.sessionId);
-    const arbiterClaudeId = readArbiterMarker()?.claudeSessionId ?? null; // live loop-guard identity
-    const { wake, why } = shouldWakeArbiter(session, t.ts, arbiterClaudeId, lastWokeForSession);
+    const marker = readArbiterMarker();
+    const arbiterClaudeId = marker?.claudeSessionId ?? null; // live loop-guard identity
+    const arbiterZmxSession = marker?.zmxSession ?? null;
+    const { wake, why } = shouldWakeArbiter(session, t.ts, arbiterClaudeId, arbiterZmxSession, lastWokeForSession);
     if (!wake || !session) {
       console.log(`[turn-end-wake] ${t.sessionId} — not waking: ${why}`);
       return;

@@ -209,35 +209,52 @@ describe("compressLastAssistantMessage — local-LLM de-watering, raw is the flo
 });
 
 describe("turn-end gate (shouldWakeArbiter)", () => {
-  const sess = (sessionId: string, cwd: string, title: string | null = null) => ({ sessionId, cwd, title });
+  const sess = (
+    sessionId: string,
+    cwd: string,
+    title: string | null = null,
+    zmxSession?: string,
+  ) => ({ sessionId, cwd, title, zmxSession });
   const now = 1_000_000;
 
   test("unknown session → no wake (no context to judge)", () => {
-    const r = shouldWakeArbiter(undefined, now, "arb-id", new Map());
+    const r = shouldWakeArbiter(undefined, now, "arb-id", "supa-arb", new Map());
     expect(r.wake).toBe(false);
     expect(r.why).toContain("unknown session");
   });
 
   test("LOOP GUARD: the arbiter's own claude session id never wakes it", () => {
-    const r = shouldWakeArbiter(sess("arb-id", "/Users/x/src/koru"), now, "arb-id", new Map());
+    const r = shouldWakeArbiter(sess("arb-id", "/Users/x/src/koru"), now, "arb-id", "supa-arb", new Map());
     expect(r.wake).toBe(false);
     expect(r.why).toContain("loop guard");
   });
 
+  test("LOOP GUARD: the arbiter's own zmx lane never wakes it (Cursor w/ null claudeSessionId)", () => {
+    const r = shouldWakeArbiter(
+      sess("cursor-conv-id", "/Users/x/src/6digit-arbiter", "Arbiter", "supa-arb"),
+      now,
+      null,
+      "supa-arb",
+      new Map(),
+    );
+    expect(r.wake).toBe(false);
+    expect(r.why).toContain("zmx lane");
+  });
+
   test("a non-arbiter session in a work repo wakes", () => {
-    const r = shouldWakeArbiter(sess("worker-1", "/Users/x/src/koru", "fix parser"), now, "arb-id", new Map());
+    const r = shouldWakeArbiter(sess("worker-1", "/Users/x/src/koru", "fix parser", "supa-worker"), now, "arb-id", "supa-arb", new Map());
     expect(r.wake).toBe(true);
   });
 
   test("backplane (Victoria) repo never wakes", () => {
-    const r = shouldWakeArbiter(sess("v", `${process.env.HOME}/src/6digit-victoria`), now, "arb-id", new Map());
+    const r = shouldWakeArbiter(sess("v", `${process.env.HOME}/src/6digit-victoria`), now, "arb-id", "supa-arb", new Map());
     expect(r.wake).toBe(false);
     expect(r.why).toContain("backplane");
   });
 
   test("de-dupes a recent wake for the same session", () => {
     const seen = new Map<string, number>([["worker-1", now]]);
-    const r = shouldWakeArbiter(sess("worker-1", "/Users/x/src/koru"), now + 1000, "arb-id", seen);
+    const r = shouldWakeArbiter(sess("worker-1", "/Users/x/src/koru"), now + 1000, "arb-id", "supa-arb", seen);
     expect(r.wake).toBe(false);
     expect(r.why).toContain("de-duped");
   });
