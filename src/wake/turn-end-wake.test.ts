@@ -81,11 +81,11 @@ describe("extractLastAssistantFromProseText", () => {
   });
 });
 
-describe("compressLastAssistantMessage — local-LLM de-watering, raw is the floor", () => {
+describe("compressLastAssistantMessage — signal-inference de-watering, raw is the floor", () => {
   const realFetch = globalThis.fetch;
   const savedEnv: Record<string, string | undefined> = {
-    SIGNAL_COMPRESS_URL: process.env.SIGNAL_COMPRESS_URL,
-    SIGNAL_COMPRESS_MODEL: process.env.SIGNAL_COMPRESS_MODEL,
+    SIGNAL_INFER_URL: process.env.SIGNAL_INFER_URL,
+    SIGNAL_INFER_MODEL: process.env.SIGNAL_INFER_MODEL,
     SIGNAL_COMPRESS_TIMEOUT_MS: process.env.SIGNAL_COMPRESS_TIMEOUT_MS,
     SIGNAL_COMPRESS_DISABLE: process.env.SIGNAL_COMPRESS_DISABLE,
   };
@@ -136,13 +136,13 @@ describe("compressLastAssistantMessage — local-LLM de-watering, raw is the flo
     expect(out).toContain("Want me to write the registry spec next, or land these merges first?");
   });
 
-  test("configurable endpoint + model are honored (no magic URL hardcoded)", async () => {
-    process.env.SIGNAL_COMPRESS_URL = "http://localhost:9999/v1/chat/completions";
-    process.env.SIGNAL_COMPRESS_MODEL = "google/gemma-4-12b";
+  test("configurable endpoint + model are honored (shared signal-inference config)", async () => {
+    process.env.SIGNAL_INFER_URL = "http://localhost:9999/v1/chat/completions";
+    process.env.SIGNAL_INFER_MODEL = "some/override-model";
     const seen = chatServer("gist.");
     await compressLastAssistantMessage(raw);
     expect(seen.url).toBe("http://localhost:9999/v1/chat/completions");
-    expect(seen.body.model).toBe("google/gemma-4-12b");
+    expect(seen.body.model).toBe("some/override-model");
   });
 
   test("fallback-on-error: a non-2xx response falls back to the RAW message", async () => {

@@ -25,6 +25,9 @@ import { basename, join } from "node:path";
 import { spawn } from "bun";
 import { readArbiterMarker } from "./arbiter-marker";
 import { discoverZmxDir } from "./zmx-discover";
+// The single source of truth for signal-path inference (cloud Hy3 via OpenRouter) — an
+// absolute-path cross-repo import, the same seam ZMX_SUBMIT below already uses.
+import { signalChat } from "/Users/larsde/src/6digit-cordial/src/bun/signal-inference";
 
 // Ensure zmx can find the supacode surface sockets even when launched by launchd. The
 // zmx-submit wrapper self-discovers ZMX_DIR in bash (so DELIVERY works regardless), but
@@ -65,13 +68,12 @@ const PROSE_BIN = process.env.CORDIAL_PROSE_BIN ?? "prose";
 // A hung prose must never wedge the wake service; a slow read just means no tail this card.
 const PROSE_READ_TIMEOUT_MS = Number.parseInt(process.env.CORDIAL_PROSE_READ_TIMEOUT_MS ?? "8000", 10);
 
-// Local-LLM compression endpoint (OpenAI-compatible, e.g. LM Studio). NO magic URL is baked
-// in — endpoint AND model are env-configurable; the defaults just point at a locally-loaded
-// small-and-fast model. Read at CALL time (not module load) so a re-config takes effect and
-// so tests can vary them per case.
-const DEFAULT_COMPRESS_URL = "http://localhost:1234/v1/chat/completions";
-const DEFAULT_COMPRESS_MODEL = "gemma-4-e4b-it";
-const DEFAULT_COMPRESS_TIMEOUT_MS = 4000;
+// Compression model + endpoint live in the shared signal-inference module (cloud Hy3 via
+// OpenRouter — the single source of truth for ALL signal-path inference; no local LM Studio
+// anywhere in the signal path). It reads its config at CALL time, so a re-config takes
+// effect without a restart and tests can vary SIGNAL_INFER_URL / SIGNAL_INFER_MODEL per case.
+// Cloud round-trips run slower than the old localhost call, hence the wider default timeout.
+const DEFAULT_COMPRESS_TIMEOUT_MS = 15_000;
 
 // The compressor is a DE-WATERER, nothing more. This prompt bakes the doctrine in explicitly:
 // state WHAT was said tersely, keep the final ask VERBATIM, and NEVER judge/rank/filter — the
@@ -89,45 +91,35 @@ HARD RULES — this is doctrine:
 - Output ONLY the gist and (if present) the verbatim ask. No headers, no labels, no preamble, no commentary about what you are doing.`;
 
 /**
- * DE-WATER the raw last assistant message through a local LLM (OpenAI-compatible chat
- * completion) down to a terse gist + the verbatim final ask. This is best-effort compression
- * layered ON TOP of the raw message: the raw is the FLOOR. On ANY failure — endpoint
- * unreachable, non-2xx, timeout, malformed/empty response — we return the RAW message
- * unchanged (never worse than shipping the full message, never a throw, never a block).
+ * DE-WATER the raw last assistant message through the signal-inference model (cloud Hy3 via
+ * OpenRouter — see signal-inference.ts) down to a terse gist + the verbatim final ask. This is
+ * best-effort compression layered ON TOP of the raw message: the raw is the FLOOR. On ANY
+ * failure — endpoint unreachable, non-2xx, timeout, malformed/empty response — we return the
+ * RAW message unchanged (never worse than shipping the full message, never a throw, never a
+ * block).
  *
- * Endpoint/model/timeout are env-configurable (SIGNAL_COMPRESS_URL / SIGNAL_COMPRESS_MODEL /
- * SIGNAL_COMPRESS_TIMEOUT_MS); set SIGNAL_COMPRESS_DISABLE=1 to skip the LLM entirely and
- * always ship raw.
+ * Endpoint/model come from the shared module (env: SIGNAL_INFER_URL / SIGNAL_INFER_MODEL);
+ * timeout via SIGNAL_COMPRESS_TIMEOUT_MS; set SIGNAL_COMPRESS_DISABLE=1 to skip the LLM
+ * entirely and always ship raw.
  */
 export async function compressLastAssistantMessage(raw: string): Promise<string> {
   if (process.env.SIGNAL_COMPRESS_DISABLE === "1") return raw;
   if (!raw || !raw.trim()) return raw;
-  const url = process.env.SIGNAL_COMPRESS_URL ?? DEFAULT_COMPRESS_URL;
-  const model = process.env.SIGNAL_COMPRESS_MODEL ?? DEFAULT_COMPRESS_MODEL;
   const timeoutMs = Number.parseInt(process.env.SIGNAL_COMPRESS_TIMEOUT_MS ?? String(DEFAULT_COMPRESS_TIMEOUT_MS), 10);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model,
-        temperature: 0,
-        messages: [
-          { role: "system", content: COMPRESS_PROMPT },
-          { role: "user", content: raw },
-        ],
-      }),
+    const out = await signalChat({
+      temperature: 0,
+      messages: [
+        { role: "system", content: COMPRESS_PROMPT },
+        { role: "user", content: raw },
+      ],
       signal: controller.signal,
     });
-    if (!resp.ok) return raw; // non-2xx (model not loaded, bad request…) → raw is the floor
-    const json = (await resp.json()) as { choices?: Array<{ message?: { content?: unknown } }> };
-    const out = json?.choices?.[0]?.message?.content;
-    if (typeof out !== "string" || !out.trim()) return raw; // empty/garbage shape → raw
     return out.trim();
   } catch {
-    // Unreachable endpoint, abort (timeout), network error, unparseable body — all → raw.
+    // Unreachable endpoint, non-2xx, abort (timeout), empty content, network error — all → raw.
     return raw;
   } finally {
     clearTimeout(timer);
@@ -155,7 +147,7 @@ export type Card = {
    * The subject session's LAST ASSISTANT MESSAGE, DE-WATERED — a terse gist plus the final
    * ask/question kept verbatim — the peek at WHAT was said so the Arbiter can classify the
    * turn (done vs a prose question vs blocked) WITHOUT a separate zmx-history/journal read.
-   * Compressed by a local LLM at the engine (see `readLastAssistantMessage` →
+   * Compressed by the signal-inference model at the engine (see `readLastAssistantMessage` →
    * `compressLastAssistantMessage`), never by the dumb Stop hook. Falls back to the RAW,
    * full message if the LLM is unreachable/errors/times out, and is omitted entirely when the
    * journal isn't written yet — both graceful fallbacks, the raw is always the floor. The full
@@ -184,7 +176,7 @@ function describeCard(c: Card): string {
   const note = c.note ? ` — ${c.note}` : "";
   const header = `⚡ ${c.name}${val} (${c.kind}${tk})${src}${note}${identityTail(c)}`;
   // The last assistant message rides BELOW the card header — DE-WATERED (gist + verbatim final
-  // ask) when the local LLM compressed it, or the RAW full message on fallback — the peek that
+  // ask) when the signal-inference model compressed it, or the RAW full message on fallback — the peek that
   // lets the Arbiter classify done/blocked/asked-a-question without a separate read. Omitted
   // entirely when unavailable (journal not yet written).
   const said = c.lastMessage ? `\n    ↳ last message ⤵\n${c.lastMessage}` : "";
@@ -236,8 +228,8 @@ export function extractLastAssistantFromProseText(text: string): string | null {
  * ANY failure (no journal yet, prose missing, timeout, unexpected shape) so a card always
  * ships — enrichment is best-effort, never a gate.
  *
- * SUMMARIZER SEAM (now filled) — the raw message is DE-WATERED through a local LLM
- * (`compressLastAssistantMessage`) into a terse gist + the verbatim final ask before it rides
+ * SUMMARIZER SEAM (now filled) — the raw message is DE-WATERED through the signal-inference
+ * model (`compressLastAssistantMessage`) into a terse gist + the verbatim final ask before it rides
  * on the card. The compression is best-effort ON TOP of the raw: if the LLM is unreachable,
  * errors, times out, or returns garbage, we fall straight back to the RAW message (the floor).
  * De-watering ONLY — it never pre-chews judgment or decides relevance: whether a session is
@@ -267,7 +259,7 @@ export async function readLastAssistantMessage(harnessSessionId: string): Promis
     if (!json.text) return null;
     const raw = extractLastAssistantFromProseText(json.text);
     if (raw == null) return null;
-    // ← summarizer seam, filled: de-water through the local LLM; raw is the floor on failure.
+    // ← summarizer seam, filled: de-water through the signal-inference model; raw is the floor on failure.
     return await compressLastAssistantMessage(raw);
   } catch {
     return null;
