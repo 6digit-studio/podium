@@ -74,12 +74,28 @@ export function isLarsDirect(prompt: string): boolean {
   return !/^\s*(📨|🎙)/u.test(prompt);
 }
 
+/**
+ * Is this "prompt" actually HARNESS-INJECTED user-turn content, not a human typing?
+ * UserPromptSubmit fires for machine-authored user turns too — a background
+ * <task-notification> mis-surfaced as "Lars said" three times on 2026-07-15/16 before
+ * this filter existed. The known injected shapes all open with a specific harness tag;
+ * we match that EXPLICIT list rather than "any leading <tag>", so a genuine prompt that
+ * starts with pasted XML/HTML ("<div> renders wrong…") still surfaces. Extend the list
+ * when a new machine shape leaks through — never widen to a generic tag match.
+ */
+const HARNESS_INJECTED_RE =
+  /^\s*<(task-notification|system-reminder|local-command-stdout|local-command-stderr|command-name|command-message|tool[-_]result)\b/;
+export function isHarnessInjected(prompt: string): boolean {
+  return HARNESS_INJECTED_RE.test(prompt);
+}
+
 export type PromptSessionRecord = { sessionId: string; cwd: string; title: string | null; zmxSession?: string };
 export type PromptEvent = { sessionId: string; prompt: string; ts: number; cwd?: string; zmxSession?: string };
 
 /**
  * Which ingested prompts surface to the Arbiter. Provenance first (the whole trick),
- * then the same loop guards as the turn-end gate: never surface Lars talking to the
+ * then GENUINENESS (a harness-injected user turn is nobody talking — see
+ * isHarnessInjected), then the same loop guards as the turn-end gate: never surface Lars talking to the
  * ARBITER itself (the Arbiter already has those words — and a surfaced copy would ride
  * a delivery whose own hook re-fires), and never surface backplane-repo traffic.
  * An UNKNOWN session is fine here — the hook carries cwd in-band, so the card can be
@@ -92,6 +108,7 @@ export function shouldSurfacePrompt(
   arbiterZmxSession: string | null,
 ): { surface: boolean; why: string } {
   if (!isLarsDirect(event.prompt)) return { surface: false, why: "marked (📨/🎙) — fleet-routed, not Lars" };
+  if (isHarnessInjected(event.prompt)) return { surface: false, why: "harness-injected user turn (task-notification/system tag) — not a human prompt" };
   if (arbiterClaudeId && event.sessionId === arbiterClaudeId) {
     return { surface: false, why: "arbiter's own session (loop guard)" };
   }

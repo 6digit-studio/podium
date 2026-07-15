@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { composePromptBrief, isLarsDirect, shouldSurfacePrompt, type PromptCard, type PromptEvent } from "./lars-direct-wake";
+import { composePromptBrief, isHarnessInjected, isLarsDirect, shouldSurfacePrompt, type PromptCard, type PromptEvent } from "./lars-direct-wake";
 
 const event = (overrides: Partial<PromptEvent> = {}): PromptEvent => ({
   sessionId: "worker-1",
@@ -23,6 +23,41 @@ describe("the provenance filter — the whole trick", () => {
 
   test("a marker mid-prompt does not disqualify — only a LEADING sentinel is provenance", () => {
     expect(isLarsDirect("tell the worker to send 📨 style cues")).toBe(true);
+  });
+});
+
+describe("the genuineness filter — harness-injected user turns are nobody talking", () => {
+  // The exact shape that mis-surfaced as "Lars said" three times (2026-07-15/16):
+  // a background-task completion fires UserPromptSubmit like a human prompt would.
+  const taskNotification =
+    "<task-notification>\n<task-id>b17h38vdx</task-id>\n<tool-use-id>toolu_01JWZ</tool-use-id>\n" +
+    "<output-file>/tmp/tasks/b17h38vdx.output</output-file>\n<status>completed</status>\n" +
+    "<summary>Background command finished</summary>\n</task-notification>";
+
+  test("a <task-notification> is harness-injected, never Lars", () => {
+    expect(isHarnessInjected(taskNotification)).toBe(true);
+  });
+
+  test("other machine shapes are too: system-reminder, local-command output, tool results", () => {
+    expect(isHarnessInjected("<system-reminder>context low</system-reminder>")).toBe(true);
+    expect(isHarnessInjected("<local-command-stdout>ok</local-command-stdout>")).toBe(true);
+    expect(isHarnessInjected("<local-command-stderr>boom</local-command-stderr>")).toBe(true);
+    expect(isHarnessInjected("<command-name>/foo</command-name>")).toBe(true);
+    expect(isHarnessInjected("<tool_result>…</tool_result>")).toBe(true);
+    expect(isHarnessInjected("  <task-notification>leading whitespace</task-notification>")).toBe(true);
+  });
+
+  test("a REAL prompt is not — even one that starts with pasted XML/HTML", () => {
+    expect(isHarnessInjected("please fix the parser first")).toBe(false);
+    expect(isHarnessInjected("<div> renders wrong on the wall, look at this markup")).toBe(false);
+    expect(isHarnessInjected("look at this <task-notification> we mis-surfaced")).toBe(false); // mid-prompt mention
+  });
+
+  test("the gate skips a harness-injected turn even though it is unmarked", () => {
+    const session = { sessionId: "worker-1", cwd: "/Users/larsde/src/koru", title: "koru", zmxSession: "supa-worker" };
+    const { surface, why } = shouldSurfacePrompt(event({ prompt: taskNotification }), session, null, null);
+    expect(surface).toBe(false);
+    expect(why).toContain("harness-injected");
   });
 });
 
