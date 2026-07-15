@@ -201,6 +201,50 @@ describe("WS /events", () => {
   });
 });
 
+describe("POST /prompts", () => {
+  test("relays an ingested prompt to /events verbatim (markers included)", async () => {
+    start();
+    const ws = new WebSocket(`${base.replace(/^http/, "ws")}/events?token=${TOKEN}`);
+    const received: SourceEventLike[] = [];
+    const got = (n: number) =>
+      new Promise<void>((resolve, reject) => {
+        const check = () => (received.length >= n ? resolve() : setTimeout(check, 5));
+        check();
+        setTimeout(() => reject(new Error("ws timeout")), 1000);
+      });
+    ws.addEventListener("message", (e) => received.push(JSON.parse(String((e as MessageEvent).data))));
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve());
+      ws.addEventListener("error", () => reject(new Error("ws open error")));
+    });
+    await got(1); // snapshot-on-connect
+
+    const res = await authed("/prompts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: "s-a", prompt: "📨 routed cue", ts: 42, cwd: "/tmp/w", zmxSession: "supa-abc" }),
+    });
+    expect(res.status).toBe(200);
+    await got(2);
+    // Verbatim relay — the 📨 marker survives; provenance judgment is the reader's, not Podium's.
+    expect(received[1]).toMatchObject({
+      kind: "prompt",
+      prompt: { sessionId: "s-a", prompt: "📨 routed cue", ts: 42, cwd: "/tmp/w", zmxSession: "supa-abc" },
+    });
+    ws.close();
+  });
+
+  test("rejects a missing sessionId or empty prompt; garbage ts falls back to server-now", async () => {
+    start();
+    const post = (body: unknown) =>
+      authed("/prompts", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    expect((await post({ prompt: "hi" })).status).toBe(400);
+    expect((await post({ sessionId: "s-a", prompt: "" })).status).toBe(400);
+    expect((await post({ sessionId: "s-a" })).status).toBe(400);
+    expect((await post({ sessionId: "s-a", prompt: "hi", ts: "not-a-clock" })).status).toBe(200);
+  });
+});
+
 interface SourceEventLike {
   kind: string;
   [k: string]: unknown;

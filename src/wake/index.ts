@@ -13,12 +13,15 @@
 //     have their own launchd agent (RunAtLoad + KeepAlive), so an Arbiter gets woken no
 //     matter what the launcher is doing.
 //
-// It starts BOTH organs against the same Podium /events stream:
-//   - startTurnEndWake — worker turn-ends → gated → durable-spooled agent sink → zmx-submit
-//   - startDeathWake   — crashed/hung sessions → wake the Arbiter
-// Both read the durable marker live and deliver via the zmx-submit wrapper.
+// It starts THREE organs against the same Podium /events stream:
+//   - startTurnEndWake    — worker turn-ends → gated → durable-spooled agent sink → zmx-submit
+//   - startDeathWake      — crashed/hung sessions → wake the Arbiter
+//   - startLarsDirectWake — Lars's direct (UNMARKED) prompts to workers → provenance-
+//                           filtered → the same spool-first clamped agent sink
+// All read the durable marker live and deliver via the zmx-submit wrapper.
 
 import { startDeathWake } from "./death-wake";
+import { startLarsDirectWake } from "./lars-direct-wake";
 import { startTurnEndWake } from "./turn-end-wake";
 
 const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
@@ -32,14 +35,20 @@ const deathWake = startDeathWake();
 // marked Arbiter session. Exactly ONE consumer home = this service, so no double-delivery.
 const turnEndWake = startTurnEndWake();
 
-console.log("[wake] both organs live (turn-end + death); waking the marked Arbiter on surprise");
+// The lars-direct wake: watch Podium for UNMARKED (= Lars-direct) prompts to workers and
+// surface them into the marked Arbiter session — the proactive twin of the lastPrompt poll
+// (belief: 6digit-arbiter/concepts/frag-arbiter-read-lars-direct.md).
+const larsDirectWake = startLarsDirectWake();
+
+console.log("[wake] all three organs live (turn-end + death + lars-direct); waking the marked Arbiter on surprise");
 
 let shuttingDown = false;
 function shutdown(): void {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log("[wake] shutting down — stopping both organs");
+  console.log("[wake] shutting down — stopping all organs");
   turnEndWake.stop();
+  larsDirectWake.stop();
   deathWake.stop();
   process.exit(0);
 }

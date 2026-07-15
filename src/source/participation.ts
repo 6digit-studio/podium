@@ -104,7 +104,7 @@ export class ParticipationSource implements SessionSource {
         listener(event);
         return;
       }
-      const sessionId = event.kind === "tool" ? event.tool.sessionId : event.transition.sessionId;
+      const sessionId = event.kind === "tool" ? event.tool.sessionId : event.kind === "prompt" ? event.prompt.sessionId : event.transition.sessionId;
       const owner = this.inner.snapshot().find((s) => s.sessionId === sessionId);
       if (owner != null && this.visible(this.roleFor(owner))) {
         listener(event);

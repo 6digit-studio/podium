@@ -127,11 +127,35 @@ export type SessionTransition = {
   ts: number; // epoch ms the transition happened
 };
 
-/** Events a source pushes: a fresh snapshot, a live tool call, or a transition. */
+/**
+ * An incoming HUMAN PROMPT to a session, ingested from a UserPromptSubmit hook
+ * (POST /prompts). Same dumb-hook doctrine as SessionTransition: the hook reports
+ * the prompt verbatim with no judgment — PROVENANCE classification (a leading 📨 =
+ * fleet-routed cue, 🎙 = voice, unmarked = Lars talking to the session directly)
+ * and gating stay with the reader (the lars-direct wake organ).
+ */
+export type SessionPrompt = {
+  sessionId: string;
+  /** The submitted prompt text, verbatim (leading provenance marker included). */
+  prompt: string;
+  /**
+   * The session's cwd as the hook saw it. Carried in-band because a hook can fire
+   * for a session the journal projection doesn't know (e.g. CHILD_SESSION claudes
+   * write no journal) — the reader must be able to label the card without a record.
+   */
+  cwd?: string;
+  /** The zmx lane the hook fired from, when present (same as SessionTransition). */
+  zmxSession?: string;
+  ts: number; // epoch ms the prompt was submitted
+};
+
+/** Events a source pushes: a fresh snapshot, a live tool call, a transition, or an
+ *  ingested human prompt (server-relayed — see SessionPrompt). */
 export type SourceEvent =
   | { kind: "sessions"; sessions: SessionRecord[] }
   | { kind: "tool"; tool: ToolEvent }
-  | { kind: "transition"; transition: SessionTransition };
+  | { kind: "transition"; transition: SessionTransition }
+  | { kind: "prompt"; prompt: SessionPrompt };
 
 /** What Podium reads sessions from. A chrome may later enrich/extend this. */
 export interface SessionSource {

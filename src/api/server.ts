@@ -24,11 +24,16 @@
 //                                                  "beat" (tool finished; feeds death detection),
 //                                                  or "tool-start" (tool started; suppresses
 //                                                  death detection while it's in flight)
+//   POST /prompts  { sessionId, prompt, ts, cwd?, zmxSession? } → hook ingest: a human
+//                                                  prompt was submitted to the session
+//                                                  (UserPromptSubmit). Relayed verbatim to
+//                                                  /events as {kind:"prompt"} — provenance
+//                                                  classification stays with the reader.
 //   WS   /events                              → snapshot on connect, then deltas
 
 import type { Server, ServerWebSocket } from "bun";
 import type { ChromeContract, ContractEvent } from "../contract/types.ts";
-import type { HarnessId, SessionRecord, SessionSource, SessionTransition, SourceEvent } from "../source/types.ts";
+import type { HarnessId, SessionPrompt, SessionRecord, SessionSource, SessionTransition, SourceEvent } from "../source/types.ts";
 import { parseTranscript } from "../transcript/reader.ts";
 import { TranscriptUnavailable, type ConversationRef, type ConversationTree, type TranscriptReader } from "../transcript/types.ts";
 import { extractToken, tokenMatches } from "./auth.ts";
@@ -209,6 +214,13 @@ export class PodiumServer {
       return this.handleTransition(request);
     }
 
+    // Human-prompt ingest — a UserPromptSubmit hook POSTs the submitted prompt verbatim.
+    // The hook stays dumb (no provenance judgment); Podium relays it to /events as
+    // {kind:"prompt"} and consumers (the lars-direct wake organ) classify + gate.
+    if (path === "/prompts" && request.method === "POST") {
+      return this.handlePrompt(request);
+    }
+
     const segments = path.split("/").filter((s) => s !== "");
     if (segments[0] === "sessions") {
       return this.handleSessions(request, url, segments.slice(1));
@@ -382,6 +394,35 @@ export class PodiumServer {
     // ingest volume is one line per turn-end/heartbeat, cheap enough to always log.
     console.error(`[podium] transition ingested: sessionId=${sessionId} event=${event}${lane ? ` zmx=${lane}` : ""}`);
     this.onTransition({ sessionId, event, ts: at, ...(lane ? { zmxSession: lane } : {}) });
+    return json({ ok: true });
+  }
+
+  private async handlePrompt(request: Request): Promise<Response> {
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return error(400, "body must be JSON");
+    }
+    if (body == null || typeof body !== "object") return error(400, "body must be an object");
+    const { sessionId, prompt, ts, cwd, zmxSession } = body as {
+      sessionId?: unknown;
+      prompt?: unknown;
+      ts?: unknown;
+      cwd?: unknown;
+      zmxSession?: unknown;
+    };
+    if (typeof sessionId !== "string" || sessionId === "") return error(400, "sessionId (non-empty string) is required");
+    if (typeof prompt !== "string" || prompt === "") return error(400, "prompt (non-empty string) is required");
+    // ts is advisory — same posture as /transitions: a garbage clock never rejects the signal.
+    const at = typeof ts === "number" && Number.isFinite(ts) && ts > 0 ? ts : Date.now();
+    const dir = typeof cwd === "string" && cwd !== "" ? cwd : undefined;
+    const lane = typeof zmxSession === "string" && zmxSession !== "" ? zmxSession : undefined;
+    const event: SessionPrompt = { sessionId, prompt, ts: at, ...(dir ? { cwd: dir } : {}), ...(lane ? { zmxSession: lane } : {}) };
+    // One line per ingest, unconditionally — the same visibility lesson as /transitions
+    // (a silent ingest outage is invisible from both ends). Log identity, never content.
+    console.error(`[podium] prompt ingested: sessionId=${sessionId}${lane ? ` zmx=${lane}` : ""} (${prompt.length} chars)`);
+    this.broadcast({ kind: "prompt", prompt: event });
     return json({ ok: true });
   }
 

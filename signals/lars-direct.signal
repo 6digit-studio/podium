@@ -1,0 +1,7 @@
+name: lars-direct
+kind: measured
+shape: categorical
+face: in
+membrane: false
+note: Lars spoke DIRECTLY to a worker session — an UNMARKED incoming prompt (no leading 📨 fleet-routed / 🎙 voice sentinel), surfaced by the lars-direct wake organ (6digit-podium src/wake/lars-direct-wake.ts). Per-session instance suffix folds to one card with a ×N distinct-session badge. Arbiter delivery stays via the wake service's own agent sink — this route is surface-ONLY, never `agent`, the same no-double-delivery doctrine as session-turn-end. The wall shows identity only; Lars's verbatim words ride the Arbiter's card and Podium's lastPrompt.
+route: surface

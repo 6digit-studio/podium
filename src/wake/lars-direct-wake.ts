@@ -1,0 +1,352 @@
+// lars-direct-wake.ts — the supervisor's half of the LARS-DIRECT wake: Lars's direct
+// messages to any worker, surfaced into the Arbiter's agent sink the moment they happen.
+//
+// The wake chain (mirrors turn-end-wake exactly): a human prompt is submitted to a worker
+// session → its UserPromptSubmit hook POSTs the prompt verbatim to Podium
+// (:7878/prompts) → Podium relays it on /events as {kind:"prompt"} → THIS organ applies
+// the PROVENANCE FILTER and delivers the passers as cards into the marked Arbiter
+// session's TUI via the same spool-first, clamped agent-sink pattern.
+//
+// THE PROVENANCE FILTER IS THE WHOLE TRICK (frag-provenance-marker, inverted): every
+// message routed through the fleet's writers carries a leading sentinel — 📨 for
+// zmx-submit deliveries (Arbiter cues, agent-sink briefs, wakes), 🎙 for voice. A
+// worker's incoming prompt with NO leading marker is therefore, by definition, LARS
+// TALKING TO THAT WORKER DIRECTLY. The narrator's readLarsVerbatim (6digit-cordial)
+// already uses this exact filter; this organ is its proactive twin — instead of the
+// Arbiter polling each session's lastPrompt, the steer is pushed the moment it lands
+// (belief: 6digit-arbiter/concepts/frag-arbiter-read-lars-direct.md).
+//
+// Lars's words ride the card VERBATIM — never compressed, never de-watered. The
+// de-watering doctrine (turn-end-wake) exists for agent output; what Lars said IS the
+// payload here and must survive word for word.
+//
+// It lives in the STANDALONE WAKE SERVICE (com.6digit.wake) beside turn-end-wake and
+// death-wake — a third sibling organ with its own Podium WS and its own clamped sink,
+// the same shape death-wake already established. It does NOT double-deliver anything:
+// turn-end cards and prompt cards are different event classes with one consumer each.
+
+import { appendFileSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+import { spawn } from "bun";
+import { readArbiterMarker } from "./arbiter-marker";
+import { discoverZmxDir } from "./zmx-discover";
+
+// Same launchd blindness guard as turn-end-wake (idempotent when it already ran).
+if (!process.env.ZMX_DIR) {
+  const dir = discoverZmxDir();
+  if (dir) process.env.ZMX_DIR = dir;
+}
+
+const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
+// The Cordial signals bus (:6285) — a passing Lars-direct steer is ALSO fired there so
+// the War Room signals column shows it. SURFACE-ONLY route (see signals/lars-direct.signal):
+// Arbiter delivery stays via this organ's own sink, the same no-double-delivery doctrine
+// as session-turn-end. Best-effort — a down bus never blocks the Arbiter delivery.
+const SIGNALS_URL = process.env.CORDIAL_SIGNALS_URL ?? "http://127.0.0.1:6285";
+const SIGNALS_FIRE_TIMEOUT_MS = Number.parseInt(process.env.CORDIAL_SIGNALS_FIRE_TIMEOUT_MS ?? "2500", 10);
+const ZMX_SUBMIT = "/Users/larsde/src/6digit-cordial/src/bun/zmx-submit";
+const STORE_DIR = join(homedir(), ".6digit-cordial");
+// Same durable agent-sink record as turn-end-wake — one spool for everything the sink saw.
+const SPOOL_PATH = join(STORE_DIR, "agent-spool.jsonl");
+const VICTORIA_REPO = process.env.CORDIAL_VICTORIA_REPO ?? join(homedir(), "src", "6digit-victoria");
+const RECONNECT_MS = 3000;
+
+// The same clock + HARD clamp constants as the turn-end sink ("rate-clamp it like the
+// agent sink"). The clamp is deliberately not env-tunable — the mechanical backstop that
+// survives any misconfiguration. A burst of Lars typing batches into briefs; no card's
+// CONTENT is ever dropped by a dedup (his words are the payload), only buffered/batched.
+const SINK_CLOCK_MS = Number.parseInt(process.env.CORDIAL_AGENT_SINK_CLOCK_MS ?? "30000", 10);
+const CLAMP_MIN_SUBMIT_INTERVAL_MS = 10_000;
+const CLAMP_MAX_CARDS_PER_SUBMIT = 12;
+const CLAMP_MAX_PENDING = 200;
+
+// ---------------------------------------------------------------------------
+// The provenance filter + gate — pure, exported for tests.
+// ---------------------------------------------------------------------------
+
+/**
+ * Is this prompt LARS TALKING DIRECTLY to the session? True iff UNMARKED: a leading
+ * 📨 is a fleet-routed delivery (zmx-submit: cues, briefs, wakes) and 🎙 is voice —
+ * neither is Lars-at-this-worker. Identical to readLarsVerbatim's filter (cordial).
+ */
+export function isLarsDirect(prompt: string): boolean {
+  return !/^\s*(📨|🎙)/u.test(prompt);
+}
+
+export type PromptSessionRecord = { sessionId: string; cwd: string; title: string | null; zmxSession?: string };
+export type PromptEvent = { sessionId: string; prompt: string; ts: number; cwd?: string; zmxSession?: string };
+
+/**
+ * Which ingested prompts surface to the Arbiter. Provenance first (the whole trick),
+ * then the same loop guards as the turn-end gate: never surface Lars talking to the
+ * ARBITER itself (the Arbiter already has those words — and a surfaced copy would ride
+ * a delivery whose own hook re-fires), and never surface backplane-repo traffic.
+ * An UNKNOWN session is fine here — the hook carries cwd in-band, so the card can be
+ * labeled without a Podium record (CHILD_SESSION claudes write no journal).
+ */
+export function shouldSurfacePrompt(
+  event: PromptEvent,
+  session: PromptSessionRecord | undefined,
+  arbiterClaudeId: string | null,
+  arbiterZmxSession: string | null,
+): { surface: boolean; why: string } {
+  if (!isLarsDirect(event.prompt)) return { surface: false, why: "marked (📨/🎙) — fleet-routed, not Lars" };
+  if (arbiterClaudeId && event.sessionId === arbiterClaudeId) {
+    return { surface: false, why: "arbiter's own session (loop guard)" };
+  }
+  const lane = event.zmxSession ?? session?.zmxSession;
+  if (arbiterZmxSession && lane === arbiterZmxSession) {
+    return { surface: false, why: "arbiter's own zmx lane (loop guard)" };
+  }
+  const cwd = event.cwd ?? session?.cwd;
+  if (cwd && cwd.startsWith(VICTORIA_REPO)) return { surface: false, why: "backplane repo" };
+  return { surface: true, why: "unmarked prompt — Lars direct to a worker" };
+}
+
+// ---------------------------------------------------------------------------
+// Card + brief — the prompt rides VERBATIM below the header.
+// ---------------------------------------------------------------------------
+
+export type PromptCard = {
+  /** Session label (title ?? repo basename). */
+  label: string;
+  /** Repo basename, for the glance line. */
+  repo: string;
+  cwd: string;
+  /** What Lars said, verbatim. */
+  prompt: string;
+  zmxSession?: string;
+  harnessSessionId: string;
+  ts: number;
+};
+
+function describePromptCard(c: PromptCard): string {
+  const zmx = c.zmxSession ? ` · zmx:${c.zmxSession}` : "";
+  const header = `⚡ lars-direct = ${c.label} (measured) · via lars-direct-wake — Lars → ${c.repo} (${c.cwd})${zmx} · sid:${c.harnessSessionId}`;
+  return `${header}\n    ↳ Lars said ⤵\n${c.prompt}`;
+}
+
+/** One submitted brief per clock period — same envelope the turn-end sink uses. */
+export function composePromptBrief(cards: PromptCard[], droppedUnderFlood: number): string {
+  const lines = cards.map(describePromptCard);
+  const overflow = droppedUnderFlood > 0 ? `\n(+${droppedUnderFlood} older card(s) dropped under flood — full record in ${SPOOL_PATH})` : "";
+  return `SIGNALS — ${cards.length} card(s) on your agent sink (Lars direct steers):\n${lines.join("\n")}${overflow}\n` + `— cordial signals bus (agent sink)`;
+}
+
+/** `zmx list` prints one `name=<session>\tpid=...` line per live session. */
+async function zmxSessionAlive(name: string): Promise<boolean> {
+  const proc = spawn(["zmx", "list"], { stdout: "pipe", stderr: "pipe" });
+  const out = await new Response(proc.stdout).text();
+  if ((await proc.exited) !== 0) {
+    throw new Error(`zmx list exited ${proc.exitCode}: ${(await new Response(proc.stderr).text()).trim()}`);
+  }
+  return out.split("\n").some((l) => l.trim().startsWith(`name=${name}\t`) || l.trim() === `name=${name}`);
+}
+
+// ---------------------------------------------------------------------------
+// The War Room fire — surface-only (route in signals/lars-direct.signal), so the wall
+// shows the steer without double-delivering it. Identity only, never the prompt text —
+// the wall is glanced from 10 feet; the words live on the Arbiter's card and in Podium.
+// ---------------------------------------------------------------------------
+
+function promptSignalName(harnessSessionId: string): string {
+  const hex = String(harnessSessionId).replace(/[^0-9a-f]/gi, "").slice(0, 8);
+  return hex.length >= 6 ? `lars-direct.${hex}` : "lars-direct";
+}
+
+async function fireLarsDirectToBus(card: PromptCard): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SIGNALS_FIRE_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${SIGNALS_URL}/signal`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: promptSignalName(card.harnessSessionId),
+        kind: "measured",
+        value: card.label,
+        face: "in",
+        note: `Lars → ${card.repo}`,
+        source: "lars-direct-wake",
+        repo: card.repo,
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      console.error(`[lars-direct-wake] signals bus rejected lars-direct for ${card.label} (${res.status})`);
+    }
+  } catch (err) {
+    console.error(`[lars-direct-wake] signals bus fire failed for ${card.label}: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// startLarsDirectWake — the whole organ: Podium WS (sessions map + prompt events),
+// the provenance gate, the durable-spooled agent sink, the clamped zmx-submit delivery.
+// ---------------------------------------------------------------------------
+
+export function startLarsDirectWake(): { stop: () => void } {
+  const sessions = new Map<string, PromptSessionRecord>();
+  const pending: PromptCard[] = [];
+  let droppedUnderFlood = 0;
+  let lastSubmitAt = 0;
+  let submitting = false;
+  let lastHoldReason: string | null = null;
+
+  // --- the agent sink (spool-first, clamp, deliver) — the turn-end sink's exact shape ---
+  function push(card: PromptCard): void {
+    try {
+      mkdirSync(STORE_DIR, { recursive: true });
+      appendFileSync(SPOOL_PATH, JSON.stringify({ name: "lars-direct", ...card, at: Date.now() }) + "\n");
+    } catch (err) {
+      console.error(`[lars-direct-wake] agent spool append FAILED for ${card.label}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    pending.push(card);
+    while (pending.length > CLAMP_MAX_PENDING) {
+      pending.shift();
+      droppedUnderFlood++;
+    }
+  }
+
+  function hold(reason: string): void {
+    if (lastHoldReason !== reason) {
+      lastHoldReason = reason;
+      console.log(`[lars-direct-wake] agent sink holding ${pending.length} card(s) — ${reason}`);
+    }
+  }
+
+  async function flush(): Promise<void> {
+    if (submitting || pending.length === 0) return;
+    const marker = readArbiterMarker(); // re-read live: re-marking takes effect with no restart
+    const session = marker?.zmxSession ?? null;
+    if (!session) return hold("no arbiter marked");
+    let alive: boolean;
+    try {
+      alive = await zmxSessionAlive(session);
+    } catch (err) {
+      return hold(`zmx list failed (${err instanceof Error ? err.message : String(err)})`);
+    }
+    if (!alive) return hold(`arbiter ${session} not alive in zmx list`);
+    if (Date.now() - lastSubmitAt < CLAMP_MIN_SUBMIT_INTERVAL_MS) return;
+    lastHoldReason = null;
+
+    const batch = pending.splice(0, CLAMP_MAX_CARDS_PER_SUBMIT);
+    const dropped = droppedUnderFlood;
+    droppedUnderFlood = 0;
+    const brief = composePromptBrief(batch, dropped);
+    submitting = true;
+    lastSubmitAt = Date.now();
+    try {
+      const proc = spawn([ZMX_SUBMIT, session, brief], { stdout: "pipe", stderr: "pipe" });
+      if ((await proc.exited) !== 0) {
+        const err = (await new Response(proc.stderr).text()).trim();
+        pending.unshift(...batch);
+        droppedUnderFlood += dropped;
+        console.error(`[lars-direct-wake] zmx-submit to ${session} failed (exit ${proc.exitCode}): ${err}`);
+        return;
+      }
+      console.log(`[lars-direct-wake] delivered ${batch.length} card(s) to ${session}${dropped ? ` (+${dropped} dropped under flood)` : ""}`);
+    } catch (err) {
+      pending.unshift(...batch);
+      droppedUnderFlood += dropped;
+      console.error(`[lars-direct-wake] agent sink delivery threw: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      submitting = false;
+    }
+  }
+
+  // --- the prompt monitor (provenance gate → push) ---
+  function onPrompt(event: PromptEvent): void {
+    const session = sessions.get(event.sessionId);
+    const marker = readArbiterMarker();
+    const { surface, why } = shouldSurfacePrompt(event, session, marker?.claudeSessionId ?? null, marker?.zmxSession ?? null);
+    if (!surface) {
+      console.log(`[lars-direct-wake] ${event.sessionId} — not surfacing: ${why}`);
+      return;
+    }
+    // cwd in-band from the hook beats the Podium record (a journal-less session has none).
+    const cwd = event.cwd ?? session?.cwd ?? "(unknown cwd)";
+    const repo = basename(cwd);
+    const card: PromptCard = {
+      label: session?.title ?? repo,
+      repo,
+      cwd,
+      prompt: event.prompt,
+      zmxSession: event.zmxSession ?? session?.zmxSession,
+      harnessSessionId: event.sessionId,
+      ts: event.ts,
+    };
+    push(card);
+    void fireLarsDirectToBus(card);
+    console.log(`[lars-direct-wake] surfaced Lars-direct steer to ${event.sessionId} (${card.label})`);
+  }
+
+  // --- the Podium connection (parallels turn-end-wake: raw WS to standalone :7878) ---
+  let ws: WebSocket | null = null;
+  let stopped = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function connect(): void {
+    if (stopped) return;
+    ws = new WebSocket(`${PODIUM_URL.replace(/^http/, "ws")}/events`);
+    ws.onopen = () => console.log(`[lars-direct-wake] watching Podium ${PODIUM_URL} for Lars-direct prompts`);
+    ws.onmessage = (event) => {
+      let msg: {
+        kind?: string;
+        sessions?: Array<{ sessionId: string; cwd: string; title: string | null; zmxSession?: string }>;
+        prompt?: { sessionId?: string; prompt?: string; ts?: number; cwd?: string; zmxSession?: string };
+      };
+      try {
+        msg = JSON.parse(String((event as MessageEvent).data));
+      } catch {
+        return;
+      }
+      if (msg.kind === "sessions" && Array.isArray(msg.sessions)) {
+        for (const s of msg.sessions)
+          sessions.set(s.sessionId, { sessionId: s.sessionId, cwd: s.cwd, title: s.title ?? null, zmxSession: s.zmxSession });
+        return;
+      }
+      if (msg.kind === "prompt" && msg.prompt?.sessionId && typeof msg.prompt.prompt === "string" && msg.prompt.prompt !== "") {
+        onPrompt({
+          sessionId: String(msg.prompt.sessionId),
+          prompt: msg.prompt.prompt,
+          ts: typeof msg.prompt.ts === "number" ? msg.prompt.ts : Date.now(),
+          cwd: typeof msg.prompt.cwd === "string" && msg.prompt.cwd !== "" ? msg.prompt.cwd : undefined,
+          zmxSession: typeof msg.prompt.zmxSession === "string" && msg.prompt.zmxSession !== "" ? msg.prompt.zmxSession : undefined,
+        });
+      }
+    };
+    ws.onclose = () => {
+      if (!stopped) reconnectTimer = setTimeout(connect, RECONNECT_MS);
+    };
+    ws.onerror = () => {
+      try {
+        ws?.close();
+      } catch {
+        /* already closing */
+      }
+    };
+  }
+
+  connect();
+  const timer = setInterval(() => void flush(), Math.max(SINK_CLOCK_MS, CLAMP_MIN_SUBMIT_INTERVAL_MS));
+  console.log(
+    `[lars-direct-wake] agent sink live (clock ${SINK_CLOCK_MS}ms, clamp: ≥${CLAMP_MIN_SUBMIT_INTERVAL_MS}ms between submits, ≤${CLAMP_MAX_CARDS_PER_SUBMIT} cards/brief, ≤${CLAMP_MAX_PENDING} buffered)`,
+  );
+
+  return {
+    stop: () => {
+      stopped = true;
+      clearInterval(timer);
+      if (reconnectTimer != null) clearTimeout(reconnectTimer);
+      try {
+        ws?.close();
+      } catch {
+        /* already closed */
+      }
+    },
+  };
+}
