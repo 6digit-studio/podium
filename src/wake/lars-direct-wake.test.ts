@@ -118,7 +118,7 @@ describe("prompt brief — Lars's words ride verbatim", () => {
     expect(brief).toContain("Lars → koru (/Users/larsde/src/koru)");
     expect(brief).toContain("· zmx:supa-worker");
     expect(brief).toContain("· sid:3a46f24f-1111-2222-3333-444455556666");
-    expect(brief).toContain("↳ Lars said ⤵");
+    expect(brief).toContain("↳ Lars said — TO THAT SESSION, not to you (awareness only) ⤵");
     expect(brief).toContain(msg); // verbatim, no truncation, no de-watering
     expect(brief).toContain("— cordial signals bus (agent sink)");
   });

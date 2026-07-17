@@ -141,7 +141,9 @@ export type PromptCard = {
 function describePromptCard(c: PromptCard): string {
   const zmx = c.zmxSession ? ` · zmx:${c.zmxSession}` : "";
   const header = `⚡ lars-direct = ${c.label} (measured) · via lars-direct-wake — Lars → ${c.repo} (${c.cwd})${zmx} · sid:${c.harnessSessionId}`;
-  return `${header}\n    ↳ Lars said ⤵\n${c.prompt}`;
+  // The addressee line is load-bearing: the Arbiter confused session-addressed steers
+  // for direct address (Lars, 2026-07-18). Say it in words on every card, not via glyphs.
+  return `${header}\n    ↳ Lars said — TO THAT SESSION, not to you (awareness only) ⤵\n${c.prompt}`;
 }
 
 /** One submitted brief per clock period — same envelope the turn-end sink uses. */
