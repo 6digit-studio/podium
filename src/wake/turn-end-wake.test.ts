@@ -241,6 +241,34 @@ describe("turn-end gate (shouldWakeArbiter)", () => {
     expect(r.why).toContain("zmx lane");
   });
 
+  test("ACP LOOP GUARD: the ACP arbiter's own harness session id never wakes it", () => {
+    // Under ACP transport the arbiter is a satellite-spawned claude session whose turn-ends
+    // post to Podium under a claude uuid that is NOT the zmx marker's — only the persona
+    // registry's live harnessSessionId identifies it. Its own turn must never wake it.
+    const r = shouldWakeArbiter(
+      sess("acp-claude-uuid", "/Users/x/src/6digit-war-room", "War Room Orientation", "launcher-supervision"),
+      now,
+      "arb-id", // zmx marker claude id — deliberately different
+      "supa-arb", // zmx lane — deliberately different
+      new Map(),
+      "acp-claude-uuid", // arbiterHarnessId (ACP session's live uuid)
+    );
+    expect(r.wake).toBe(false);
+    expect(r.why).toContain("ACP session");
+  });
+
+  test("ACP guard is inert when harnessId unknown (null) — a real worker still wakes", () => {
+    const r = shouldWakeArbiter(
+      sess("worker-x", "/Users/x/src/6digit-war-room", "some work", "supa-worker"),
+      now,
+      "arb-id",
+      "supa-arb",
+      new Map(),
+      null, // no ACP identity resolved yet
+    );
+    expect(r.wake).toBe(true);
+  });
+
   test("a non-arbiter session in a work repo wakes", () => {
     const r = shouldWakeArbiter(sess("worker-1", "/Users/x/src/koru", "fix parser", "supa-worker"), now, "arb-id", "supa-arb", new Map());
     expect(r.wake).toBe(true);

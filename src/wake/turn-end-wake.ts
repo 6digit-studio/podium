@@ -26,8 +26,16 @@ import { spawn } from "bun";
 import { readArbiterMarker } from "./arbiter-marker";
 import { discoverZmxDir } from "./zmx-discover";
 // The single source of truth for signal-path inference (cloud Hy3 via OpenRouter) — an
-// absolute-path cross-repo import, the same seam ZMX_SUBMIT below already uses.
+// absolute-path cross-repo import, the same seam persona-send below already uses.
 import { signalChat } from "/Users/larsde/src/6digit-cordial/src/bun/signal-inference";
+// The transport-agnostic delivery seam. The agent sink no longer hardwires zmx-submit —
+// it addresses the "arbiter" PERSONA and persona-send resolves the active transport
+// (zmx TUI injection or the ACP hub) from the registry + live markers. Same absolute-path
+// cross-repo import as signalChat above; the SEND fork lives once, shared with serve.ts.
+import {
+  personaSend,
+  resolvePersona,
+} from "/Users/larsde/src/6digit-cordial/src/bun/persona-send";
 
 // Ensure zmx can find the supacode surface sockets even when launched by launchd. The
 // zmx-submit wrapper self-discovers ZMX_DIR in bash (so DELIVERY works regardless), but
@@ -43,8 +51,13 @@ if (!process.env.ZMX_DIR) {
 }
 
 const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
-// The zmx-submit wrapper (self-discovers ZMX_DIR in bash; does the mouse-tracking re-arm).
-const ZMX_SUBMIT = "/Users/larsde/src/6digit-cordial/src/bun/zmx-submit";
+// The Cordial signals bus (:6285). A gated turn-end is ALSO fired here so the War Room
+// signals column can render it as a live active-session tracker (it already re-tags the
+// `session-turn-end` family to its own "turn" kind at ingest). This is the SAME turn-end
+// the Arbiter sink gets — one source of truth (the Podium stop transition + the wake gate),
+// two consumers. Best-effort: a down bus never blocks or breaks the Arbiter delivery.
+const SIGNALS_URL = process.env.CORDIAL_SIGNALS_URL ?? "http://127.0.0.1:6285";
+const SIGNALS_FIRE_TIMEOUT_MS = Number.parseInt(process.env.CORDIAL_SIGNALS_FIRE_TIMEOUT_MS ?? "2500", 10);
 const STORE_DIR = join(homedir(), ".6digit-cordial");
 const SPOOL_PATH = join(STORE_DIR, "agent-spool.jsonl");
 // Backplane coordination repos (Victoria) never wake the Arbiter (same lens the wall applies).
@@ -267,6 +280,59 @@ export async function readLastAssistantMessage(harnessSessionId: string): Promis
 }
 
 // ---------------------------------------------------------------------------
+// The War Room tracker fire — a gated turn-end also lands on the Cordial signals bus
+// (:6285/signal), which the War Room signals column reads. One source of truth: this
+// fires from the SAME gate + point as the Arbiter-sink push, so the wall and the Arbiter
+// never diverge. Best-effort ONLY — a down/slow bus is swallowed, never blocking or
+// breaking the Arbiter delivery.
+// ---------------------------------------------------------------------------
+
+/**
+ * A stable per-session instance suffix so distinct sessions FOLD to one War Room card
+ * (family "session-turn-end") while the ×N badge counts distinct sessions. The bus's and
+ * the War Room's `family()` both strip a trailing `.<hex6+>`, so `session-turn-end.<8hex>`
+ * resolves to the declared family for routing AND folds for display. Bare name when we
+ * have no id to key on.
+ */
+function turnSignalName(harnessSessionId: string | undefined): string {
+  const hex = String(harnessSessionId ?? "").replace(/[^0-9a-f]/gi, "").slice(0, 8);
+  return hex.length >= 6 ? `session-turn-end.${hex}` : "session-turn-end";
+}
+
+async function fireTurnEndToBus(cwd: string, label: string, zmxSession: string | undefined, harnessSessionId: string | undefined): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SIGNALS_FIRE_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${SIGNALS_URL}/signal`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: turnSignalName(harnessSessionId),
+        kind: "measured",
+        value: label,
+        face: "in",
+        // Glanceable subtitle: which repo turned. The full last message stays reachable to
+        // the Arbiter (its sink brief) and via prose — the wall tracker shows identity, not a
+        // transcript dump.
+        note: `turn ended · ${basename(cwd)}`,
+        source: "turn-end-monitor",
+        repo: basename(cwd),
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      console.error(`[turn-end-wake] signals bus rejected turn-end for ${label} (${res.status})`);
+    }
+  } catch (err) {
+    // Bus down / timeout / network — the War Room tracker just misses this tick; the Arbiter
+    // sink is unaffected. Never throw into the transition handler.
+    console.error(`[turn-end-wake] signals bus fire failed for ${label}: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // The gate — which turn-ends are surprising enough to wake the Arbiter. Conservative
 // v1 (loop-guard + backplane + dedup), the tunable smart part over the dumb Stop hook.
 // ---------------------------------------------------------------------------
@@ -280,6 +346,7 @@ export function shouldWakeArbiter(
   arbiterClaudeId: string | null,
   arbiterZmxSession: string | null,
   lastWokeForSession: Map<string, number>,
+  arbiterHarnessId: string | null = null,
 ): { wake: boolean; why: string } {
   if (!session) return { wake: false, why: "unknown session — no context to judge" };
   // LOOP GUARD: never wake the Arbiter about its OWN turn-ends. Delivering a wake INTO the
@@ -288,6 +355,14 @@ export function shouldWakeArbiter(
   // non-Arbiter session opened in the Arbiter's repo.
   if (arbiterClaudeId && session.sessionId === arbiterClaudeId) {
     return { wake: false, why: "arbiter's own session (loop guard)" };
+  }
+  // ACP LOOP GUARD: the ACP arbiter is a satellite-spawned claude session whose turn-ends
+  // ALSO post to Podium — but under a different claude uuid than the zmx marker's, so the
+  // guard above misses it. The persona registry carries the ACP session's LIVE harness id
+  // (refreshed by the satellite each respawn); exclude it exactly the same way. Without this,
+  // every brief the sink delivers over ACP would trigger a turn that wakes the arbiter again.
+  if (arbiterHarnessId && session.sessionId === arbiterHarnessId) {
+    return { wake: false, why: "arbiter's own ACP session (loop guard)" };
   }
   // Harness-agnostic guard (Cursor/Composer): when claudeSessionId is null the id guard
   // above is a no-op, but the marked zmx LANE still identifies the Arbiter's shell.
@@ -343,16 +418,32 @@ export function startTurnEndWake(): { stop: () => void } {
 
   async function flush(): Promise<void> {
     if (submitting || pending.length === 0) return;
-    const marker = readArbiterMarker(); // re-read live: re-marking takes effect with no restart
-    const session = marker?.zmxSession ?? null;
-    if (!session) return hold("no arbiter marked");
-    let alive: boolean;
-    try {
-      alive = await zmxSessionAlive(session);
-    } catch (err) {
-      return hold(`zmx list failed (${err instanceof Error ? err.message : String(err)})`);
+    // Resolve the arbiter persona live — the active transport (zmx | acp) and its
+    // coordinates re-read every tick, so a re-pointed registry/marker takes effect with
+    // no restart. persona-send owns the actual dispatch; here we only gate + hold.
+    const r = resolvePersona("arbiter");
+    if (r.transport === "zmx") {
+      // zmx: hold when the marked TUI lane is gone (a dead/unmarked arbiter loses nothing —
+      // spooled briefs retry when it returns).
+      if (!r.zmxSession) return hold("no arbiter marked");
+      let alive: boolean;
+      try {
+        alive = await zmxSessionAlive(r.zmxSession);
+      } catch (err) {
+        return hold(`zmx list failed (${err instanceof Error ? err.message : String(err)})`);
+      }
+      if (!alive) return hold(`arbiter ${r.zmxSession} not alive in zmx list`);
+    } else {
+      // acp: hold when the persona has no hub coordinates…
+      if (!r.acp) return hold("no ACP arbiter coords");
+      // …and — critically — REFUSE to deliver to an ACP arbiter whose live harness id we
+      // don't know. Without it the loop guard (shouldWakeArbiter) can't exclude the ACP
+      // arbiter's OWN turn-ends, so every brief we deliver would trigger a turn that wakes
+      // the arbiter again → runaway loop. Failing loud + holding is the only safe default;
+      // the satellite stamps harnessSessionId into the acp marker on each spawn.
+      if (!r.harnessSessionId)
+        return hold("ACP arbiter has no harnessSessionId (satellite not stamping) — holding to avoid a wake loop");
     }
-    if (!alive) return hold(`arbiter ${session} not alive in zmx list`);
     // The rate clamp proper: even a misconfigured 100ms clock can't beat this.
     if (Date.now() - lastSubmitAt < CLAMP_MIN_SUBMIT_INTERVAL_MS) return;
     lastHoldReason = null;
@@ -364,20 +455,19 @@ export function startTurnEndWake(): { stop: () => void } {
     submitting = true;
     lastSubmitAt = Date.now();
     try {
-      // Delivery via zmx-submit — types the brief AND submits a settled lone CR (raw
-      // `zmx send text\r` reads as a paste in a Claude TUI and never submits), then
-      // re-arms mouse-tracking (?1002/?1006) that the send dropped. All in the wrapper.
-      const proc = spawn([ZMX_SUBMIT, session, brief], { stdout: "pipe", stderr: "pipe" });
-      if ((await proc.exited) !== 0) {
-        const err = (await new Response(proc.stderr).text()).trim();
+      // Delivery via the transport-agnostic seam. Under zmx it spawns the zmx-submit wrapper
+      // (which types the brief + a settled lone CR and re-arms ?1002/?1006 mouse-tracking);
+      // under acp it lands the brief as a war-room-sourced prompt on the Convex hub.
+      const sent = await personaSend("arbiter", brief);
+      if (!sent.ok) {
         // Delivery failed — cards go BACK on the front of the buffer (standing state, not
         // evaporating asks) and the next tick retries.
         pending.unshift(...batch);
         droppedUnderFlood += dropped;
-        console.error(`[turn-end-wake] zmx-submit to ${session} failed (exit ${proc.exitCode}): ${err}`);
+        console.error(`[turn-end-wake] persona-send to arbiter via ${sent.transport} failed: ${sent.error}`);
         return;
       }
-      console.log(`[turn-end-wake] delivered ${batch.length} card(s) to ${session}${dropped ? ` (+${dropped} dropped under flood)` : ""}`);
+      console.log(`[turn-end-wake] delivered ${batch.length} card(s) to arbiter via ${sent.transport}${dropped ? ` (+${dropped} dropped under flood)` : ""}`);
     } catch (err) {
       pending.unshift(...batch);
       droppedUnderFlood += dropped;
@@ -392,9 +482,13 @@ export function startTurnEndWake(): { stop: () => void } {
     if (t.event !== "stop") return;
     const session = sessions.get(t.sessionId);
     const marker = readArbiterMarker();
-    const arbiterClaudeId = marker?.claudeSessionId ?? null; // live loop-guard identity
+    const arbiterClaudeId = marker?.claudeSessionId ?? null; // live loop-guard identity (zmx)
     const arbiterZmxSession = marker?.zmxSession ?? null;
-    const { wake, why } = shouldWakeArbiter(session, t.ts, arbiterClaudeId, arbiterZmxSession, lastWokeForSession);
+    // The ACP arbiter's live harness (claude) uuid, resolved from the persona registry —
+    // the loop-guard identity for the ACP transport (see shouldWakeArbiter). null when the
+    // active transport is zmx or the satellite hasn't stamped it yet.
+    const arbiterHarnessId = resolvePersona("arbiter").harnessSessionId ?? null;
+    const { wake, why } = shouldWakeArbiter(session, t.ts, arbiterClaudeId, arbiterZmxSession, lastWokeForSession, arbiterHarnessId);
     if (!wake || !session) {
       console.log(`[turn-end-wake] ${t.sessionId} — not waking: ${why}`);
       return;
@@ -420,6 +514,9 @@ export function startTurnEndWake(): { stop: () => void } {
       harnessSessionId: session.sessionId,
       lastMessage,
     });
+    // Same gated turn-end → the War Room active-session tracker (Cordial signals bus).
+    // Fire-and-forget, best-effort: never gates or delays the Arbiter sink push above.
+    void fireTurnEndToBus(session.cwd, label, session.zmxSession, session.sessionId);
     console.log(`[turn-end-wake] woke arbiter for ${t.sessionId} (${label})${lastMessage ? " (+last message)" : ""}`);
   }
 
