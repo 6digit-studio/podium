@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { shouldWakeOnDeath } from "./death-wake";
+import { PLANNED_EXIT_WINDOW_MS, shouldWakeOnDeath } from "./death-wake";
 import { lastPlannedExit } from "./planned-exit";
 
 describe("death-wake gate (shouldWakeOnDeath)", () => {
@@ -27,8 +27,17 @@ describe("death-wake gate (shouldWakeOnDeath)", () => {
     expect(r.why).toContain("planned exit");
   });
 
+  test("RECYCLE: suppresses even at the detector's full heartbeat-gap latency (2026-07-17 leak)", () => {
+    // The death-detect fires only after PODIUM_HANG_MS + sweep — a clean recycle's card
+    // arrived ~5.5min post-stamp and leaked past the old fixed 120s window. Pin: a stamp
+    // as old as hang-threshold + sweep must still read as a recycle.
+    const r = shouldWakeOnDeath("recycler", "arb-id", now, new Map(), now - (300_000 + 30_000));
+    expect(r.wake).toBe(false);
+    expect(r.why).toContain("planned exit");
+  });
+
   test("a STALE planned exit (older than the window) does NOT mask a later real death", () => {
-    const r = shouldWakeOnDeath("worker-1", "arb-id", now, new Map(), now - (PLANNED_EXIT_WINDOW_MS_TEST + 1));
+    const r = shouldWakeOnDeath("worker-1", "arb-id", now, new Map(), now - (PLANNED_EXIT_WINDOW_MS + 1));
     expect(r.wake).toBe(true);
   });
 
@@ -39,9 +48,6 @@ describe("death-wake gate (shouldWakeOnDeath)", () => {
     expect(r.why).toContain("de-duped");
   });
 });
-
-// The window is a private const in death-wake; this mirror keeps the "stale" case honest.
-const PLANNED_EXIT_WINDOW_MS_TEST = 120_000;
 
 describe("planned-exit ledger reader (lastPlannedExit)", () => {
   test("returns the most recent ts for a session; ignores other sessions and junk lines", () => {

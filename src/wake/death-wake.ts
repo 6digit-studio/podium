@@ -21,10 +21,14 @@ const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
 const ZMX_SUBMIT = "/Users/larsde/src/6digit-cordial/src/bun/zmx-submit";
 const RECONNECT_MS = 3000;
 const WAKE_DEDUP_MS = 300_000; // don't re-wake for the same dead session within 5 min
-// A recycle stamps the planned-exit ledger immediately before killing its TUI; the death
-// shows up on Podium within seconds. 120s is a wide grace so a slow death-detect still lands
-// inside the window, while a real crash (which never stamps) is never masked.
-const PLANNED_EXIT_WINDOW_MS = 120_000;
+// A recycle stamps the planned-exit ledger immediately before killing its TUI, but the
+// death is only DETECTED after the heartbeat-gap threshold (PODIUM_HANG_MS, default 300s)
+// plus the sweep interval — so the suppression window must cover the detector's own max
+// latency, not wall-clock "seconds." A fixed 120s leaked a bogus death card on a clean
+// recycle (observed 2026-07-17: card fired ~5.5min after the stamp). A real crash never
+// stamps, so widening the window can only mask the stamped-but-never-killed edge case.
+const PODIUM_HANG_MS = Number.parseInt(process.env.PODIUM_HANG_MS ?? "300000", 10);
+export const PLANNED_EXIT_WINDOW_MS = PODIUM_HANG_MS + 120_000;
 
 const lastWoke = new Map<string, number>();
 
