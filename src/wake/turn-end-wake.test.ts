@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { trimTailForBrief, composeBrief, extractLastAssistantFromProseText, isTurnEnd, shouldWakeArbiter, type Card } from "./turn-end-wake";
+import { trimTailForBrief, composeBrief, extractLastAssistantFromProseText, isQuietCandidate, isTurnEnd, shouldWakeArbiter, type Card } from "./turn-end-wake";
 
 const card = (name: string, value?: number | string): Card => ({ name, kind: "measured", value });
 
@@ -347,5 +347,36 @@ describe("isTurnEnd — finished vs wedged (Arbiter ruling: scanner-wedge-vs-fin
     const r = isTurnEnd(true, false);
     expect(r.turnEnd).toBe(false);
     expect(r.why).toContain("not a turn-end");
+  });
+});
+
+describe("isQuietCandidate — the scanner's trigger, after it was found to be unsatisfiable", () => {
+  const QUIET = 45_000;
+  const now = 1_000_000;
+
+  test("REGRESSION: the old trigger could never fire — working decays at 18s, quiet starts at 45s", () => {
+    // pi.ts:454 / journal.ts:480 both compute working as `age < SPINNER_WINDOW (18s)`, so a
+    // session 45s quiet ALWAYS reports working:false. The old condition asked for
+    // `working === true && age >= 45s` and fired zero times in its lifetime. The latch is
+    // what makes the trigger satisfiable at all.
+    const quietRec = { working: false, lastActivity: now - 60_000 }; // as Podium truly reports it
+    expect(isQuietCandidate(quietRec, now - 60_000, now, QUIET)).toBe(true);
+  });
+
+  test("never seen mid-turn → not a candidate (we only chase turns we watched start)", () => {
+    expect(isQuietCandidate({ working: false, lastActivity: now - 60_000 }, undefined, now, QUIET)).toBe(false);
+  });
+
+  test("still working right now → not a candidate", () => {
+    expect(isQuietCandidate({ working: true, lastActivity: now - 60_000 }, now - 60_000, now, QUIET)).toBe(false);
+  });
+
+  test("not quiet long enough → not a candidate", () => {
+    expect(isQuietCandidate({ working: false, lastActivity: now - 10_000 }, now - 20_000, now, QUIET)).toBe(false);
+  });
+
+  test("no clock or no record → not a candidate (never guess without evidence)", () => {
+    expect(isQuietCandidate({ working: false }, now - 60_000, now, QUIET)).toBe(false);
+    expect(isQuietCandidate(undefined, now - 60_000, now, QUIET)).toBe(false);
   });
 });

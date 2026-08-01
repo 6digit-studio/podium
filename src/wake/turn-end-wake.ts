@@ -409,7 +409,7 @@ async function fireTurnEndToBus(cwd: string, label: string, zmxSession: string |
 // v1 (loop-guard + backplane + dedup), the tunable smart part over the dumb Stop hook.
 // ---------------------------------------------------------------------------
 
-type SessionRecord = { sessionId: string; cwd: string; title: string | null; zmxSession?: string; lastActivity?: number; working?: boolean };
+type SessionRecord = { sessionId: string; cwd: string; title: string | null; zmxSession?: string; lastActivity?: number; working?: boolean; harness?: string };
 type SessionTransition = {
   sessionId: string;
   event: "stop" | "beat" | "dead";
@@ -436,6 +436,32 @@ type SessionTransition = {
  * because a wedge dressed as a turn-end lies about the fleet. Wedges belong to death-wake and
  * the fleet board.
  */
+/**
+ * Has this session gone quiet after having been seen mid-turn?
+ *
+ * The scanner used to ask `rec.working === true && age >= QUIET_MS`, reading `working`
+ * INSTANTANEOUSLY off the latest Podium frame. Both sources compute `working` as
+ * `stopReason is a tool call && age < SPINNER_WINDOW (18s)`, so `working` is already false by
+ * 18s — while the scanner wanted it still true at 45s. The two conditions could never hold at
+ * the same moment, and the scanner built to catch hook-less pi turn-ends fired exactly zero
+ * times in its lifetime (verified against the whole wake log, 2026-08-02).
+ *
+ * The fix is to latch the observation instead of sampling it: remember WHEN we last saw the
+ * session working, then fire on quiet. `sawWorkingAt` is that memory. This only decides that a
+ * session is a CANDIDATE — isTurnEnd still decides whether it finished or is merely wedged.
+ */
+export function isQuietCandidate(
+  rec: { working?: boolean; lastActivity?: number } | undefined,
+  sawWorkingAt: number | undefined,
+  now: number,
+  quietMs: number,
+): boolean {
+  if (rec == null || sawWorkingAt === undefined) return false;
+  if (rec.working === true) return false; // still turning right now
+  if (!rec.lastActivity) return false; // no clock to judge quiet against
+  return now - rec.lastActivity >= quietMs;
+}
+
 export function isTurnEnd(synthesized: boolean, hasTerminalAssistantMessage: boolean): { turnEnd: boolean; why: string } {
   if (!synthesized) return { turnEnd: true, why: "hook-fired stop — the worker reported its own turn-end" };
   if (hasTerminalAssistantMessage) return { turnEnd: true, why: "synthesized, terminal assistant message — finished but hook-less" };
@@ -485,6 +511,13 @@ export function shouldWakeArbiter(
 export function startTurnEndWake(): { stop: () => void } {
   const sessions = new Map<string, SessionRecord>();
   const lastWokeForSession = new Map<string, number>();
+  // When we last SAW a session mid-turn. Latched from the frames, because `working` decays
+  // after ~18s and cannot be sampled at quiet-time — see isQuietCandidate.
+  const sawWorkingAt = new Map<string, number>();
+  // Harnesses observed POSTing at least one real stop. The journal-quiet scanner stands down
+  // for these — see the scanner's header for why guessing at a harness that reports is
+  // strictly worse than staying quiet.
+  const reportingHarnesses = new Set<string>();
   const pending: Card[] = [];
   let droppedUnderFlood = 0;
   let lastSubmitAt = 0;
@@ -704,7 +737,7 @@ export function startTurnEndWake(): { stop: () => void } {
     lastFrameAt = Date.now();
     let msg: {
       kind?: string;
-      sessions?: Array<{ sessionId: string; cwd: string; title: string | null; zmxSession?: string; lastActivity?: number; working?: boolean }>;
+      sessions?: Array<{ sessionId: string; cwd: string; title: string | null; zmxSession?: string; lastActivity?: number; working?: boolean; harness?: string }>;
       transition?: { event?: string; sessionId?: string; ts?: number };
     };
     try {
@@ -717,14 +750,32 @@ export function startTurnEndWake(): { stop: () => void } {
       // each card can carry the session's normalized zmx lane. Keep the full record so
       // the journal-quiet scanner can see lastActivity + working (pi sessions whose
       // turn-ends never fire a Stop hook are detected HERE, not via transitions).
-      for (const s of msg.sessions)
-        sessions.set(s.sessionId, { sessionId: s.sessionId, cwd: s.cwd, title: s.title ?? null, zmxSession: s.zmxSession, lastActivity: s.lastActivity, working: s.working });
+      for (const s of msg.sessions) {
+        sessions.set(s.sessionId, { sessionId: s.sessionId, cwd: s.cwd, title: s.title ?? null, zmxSession: s.zmxSession, lastActivity: s.lastActivity, working: s.working, harness: s.harness });
+        // LATCH the mid-turn observation. `working` is only true for ~18s after the last
+        // journal write, so the quiet scanner cannot sample it 45s later — it has to
+        // remember (see isQuietCandidate).
+        if (s.working === true) sawWorkingAt.set(s.sessionId, Date.now());
+      }
       return;
     }
     if (msg.kind === "transition" && msg.transition?.sessionId && msg.transition.event === "stop") {
       // A real stop proves the transition channel is intact — clear the strikes the quiet
       // scanner has been accumulating against it.
       synthesizedStrikes = 0;
+      // …and this session reported for itself, so it is not a scanner candidate. Dropping the
+      // latch here is what keeps the scanner to its actual job: sessions that never report.
+      const stopped = String(msg.transition.sessionId);
+      sawWorkingAt.delete(stopped);
+      // LEARN which harnesses report for themselves. One real stop from any session of a
+      // harness proves that harness has a working stop mechanism, and the scanner stands down
+      // for all of them — see reportingHarnesses. Observed, never hardcoded: a new harness
+      // gets covered until it demonstrates otherwise.
+      const h = sessions.get(stopped)?.harness;
+      if (h && !reportingHarnesses.has(h)) {
+        reportingHarnesses.add(h);
+        console.log(`[turn-end-wake] harness "${h}" reports its own turn-ends — journal-quiet scanner stands down for it`);
+      }
       // Fire-and-forget: the enrichment (prose read) is async; the push lands when it
       // returns. The spool + buffer tolerate the loose ordering under rapid transitions.
       void onTransition({ sessionId: String(msg.transition.sessionId), event: "stop", ts: typeof msg.transition.ts === "number" ? msg.transition.ts : Date.now() });
@@ -835,35 +886,65 @@ export function startTurnEndWake(): { stop: () => void } {
     `[turn-end-wake] watchdog armed (transport: no frame for ${FRAME_SILENCE_MS}ms; stop-path: ${STOP_PATH_STRIKES} synthesized turn-ends; both cycle make-before-break)`,
   );
 
-  // ── THE JOURNAL-QUIET SCANNER (Lars 2026-08-01 — pi sessions never fire Stop hooks) ──
-  // The wake delivers a card only when Podium emits a stop transition, and Podium emits
-  // those only when something POSTs /transitions. Claude Code sessions fire the Stop
-  // hook; PI sessions have NO hook — so a pi session's turn-end simply never arrives as
-  // a transition, and the wake stays silent even though the session finished and journaled.
-  // That is the "sessions around us stop without reporting" Lars saw (comical, koru-pi).
+  // ── THE JOURNAL-QUIET SCANNER — for harnesses with NO stop mechanism at all ──────────
   //
-  // This scanner reads the sessions map (fed by the WS snapshot, which carries
-  // lastActivity + working): when a session WAS working and its lastActivity goes quiet
-  // past the threshold, we synthesize a stop for it — the hook-less fallback, keyed on
-  // the same "was working, went quiet" signal death-wake uses for crashes, but for
-  // ordinary turn-ends. A clean transition arriving later dedups naturally (the gate
-  // checks lastWokeForSession).
+  // WHAT THIS IS NOT (corrected 2026-08-02, Arbiter ruling). It was written and commented as
+  // the fallback for "pi sessions, which have NO hook". That is no longer true and the claim
+  // had to go: pi ships ~/.pi/agent/extensions/podium-turn-signal.ts and fires real stops on
+  // agent_settled — measured, 10 distinct pi sessions have POSTed stops. Worse, the trigger
+  // never worked: it asked for `working === true` at QUIET_MS (45s), while both sources
+  // compute `working` as `age < SPINNER_WINDOW (18s)`. Those cannot both hold, and the
+  // scanner fired ZERO times in its entire lifetime — a dead path advertising a job it was
+  // not doing, which is the silent-failure class this codebase keeps paying for.
   //
-  // "Went quiet" is a CANDIDATE, not a verdict: it cannot distinguish a hook-less session
-  // that finished from one still thinking or wedged. Every stop from here is therefore
-  // marked `synthesized`, and onTransition makes it prove the turn actually ended (a
-  // terminal assistant message in the journal) before any card ships.
+  // WHAT IT IS. There ARE harnesses with no stop mechanism whatsoever: of the 4 opencode
+  // sessions Podium currently knows, NONE has ever POSTed a stop, versus claude-code and pi
+  // which both do. For those sessions a turn-end genuinely never arrives as a transition, and
+  // this scanner is the only thing that would ever card them. It also catches a stop lost in
+  // transit (Podium down when the hook fired, the hook's 2s POST timing out).
+  //
+  // It is NOT the answer to a dead transport — that is the watchdog's job, and conflating the
+  // two is what produced the reconnect-storm bug.
+  //
+  // HOW IT TRIGGERS NOW. The mid-turn observation is LATCHED from the frames (sawWorkingAt)
+  // instead of sampled at quiet-time, so the decayed `working` flag no longer makes the
+  // condition unsatisfiable. And "went quiet" remains a CANDIDATE, never a verdict: every stop
+  // from here is marked `synthesized`, and onTransition makes it prove the turn actually ended
+  // (a terminal assistant message) before any card ships. A clean transition arriving later
+  // dedups naturally (the gate checks lastWokeForSession).
+  //
+  // AND IT STANDS DOWN FOR ANY HARNESS THAT REPORTS. Measured the first time the fixed trigger
+  // ran (2026-08-02): it fired on a claude-code session that was MID-TURN, whose journal ended
+  // in an ordinary assistant text message — and the terminal-state check passed it as
+  // "finished", producing exactly the false turn-end this scanner is forbidden to produce.
+  // That is not a tuning problem: in a journal, a mid-turn assistant message is INDISTINGUISH-
+  // ABLE from a finished one (Podium agreed — pendingTool was null, the session simply hadn't
+  // called its next tool yet). The only reliable end-of-turn signal for such a harness is its
+  // own stop hook, which claude-code and pi both have and both use.
+  //
+  // So the scanner covers only harnesses that have never been observed reporting a stop (of
+  // the 4 opencode sessions Podium knows, none ever has). One real stop from any session of a
+  // harness retires the guesswork for that whole harness, permanently, in this process.
+  // Learned by observation, never a hardcoded list.
   const QUIET_MS = Number.parseInt(process.env.CORDIAL_TURN_QUIET_MS ?? "45000", 10);
   const quietScanner = setInterval(() => {
     if (stopped) return;
     const now = Date.now();
-    for (const [sessionId, rec] of sessions) {
-      if (!rec.working || !rec.lastActivity) continue; // not mid-turn, or no clock
-      if (now - rec.lastActivity < QUIET_MS) continue; // still turning
-      // Was working, went quiet past the threshold, no stop arrived. Propose a stop — the
-      // terminal-state check in onTransition decides whether it was a turn-end or a wedge.
-      sessions.set(sessionId, { ...rec, working: false });
-      console.log(`[turn-end-wake] journal-quiet: ${sessionId} working→idle ${Math.round((now - rec.lastActivity) / 1000)}s no stop — checking terminal state`);
+    for (const [sessionId, seenAt] of [...sawWorkingAt]) {
+      const rec = sessions.get(sessionId);
+      // A harness that reports its own turn-ends needs no guess, and guessing produces the
+      // false turn-end documented above. Drop the latch and never look at it again.
+      if (rec?.harness && reportingHarnesses.has(rec.harness)) {
+        sawWorkingAt.delete(sessionId);
+        continue;
+      }
+      if (!isQuietCandidate(rec, seenAt, now, QUIET_MS)) continue;
+      // Seen mid-turn, now quiet past the threshold, and no stop ever arrived. Propose a
+      // stop — the terminal-state check in onTransition decides turn-end vs wedge.
+      // Clear the latch either way: this candidate has had its one chance, and re-proposing
+      // it every tick would spam the check for a session that simply ended long ago.
+      sawWorkingAt.delete(sessionId);
+      console.log(`[turn-end-wake] journal-quiet: ${sessionId} quiet ${Math.round((now - (rec?.lastActivity ?? now)) / 1000)}s with no stop — checking terminal state`);
       // A synthesized stop is a stop that was OWED and never arrived — the only honest
       // evidence that the transition channel (not merely the fleet) has gone quiet. The
       // watchdog cycles the socket after STOP_PATH_STRIKES of these; the card itself is
