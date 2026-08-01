@@ -33,6 +33,9 @@ interface JournalEntry {
   isMeta?: boolean;
   sourceToolUseID?: string;
   toolUseResult?: unknown;
+  // queue-operation entries (out-of-turn input) carry these instead of `message`.
+  operation?: string;
+  content?: unknown;
   message?: { role?: string; content?: string | ContentBlock[]; stop_reason?: string | null };
   [k: string]: unknown;
 }
@@ -124,6 +127,7 @@ export class JournalSessionSource implements SessionSource {
   private watcher: FSWatcher | null = null;
   private listeners = new Set<(event: SourceEvent) => void>();
   private debounce: ReturnType<typeof setTimeout> | null = null;
+  private dirty = new Set<string>(); // files changed since the last flush
   private tick: ReturnType<typeof setInterval> | null = null;
   // Tool events only fire post-backfill — else startup replays thousands of them.
   private live = false;
@@ -167,22 +171,45 @@ export class JournalSessionSource implements SessionSource {
     this.watcher?.close();
     this.watcher = null;
     if (this.debounce != null) clearTimeout(this.debounce);
+    this.dirty.clear();
     if (this.tick != null) clearInterval(this.tick);
     this.listeners.clear();
   }
 
   // --- internals ---
 
-  private scheduleScan(filePath: string): void {
-    if (this.debounce != null) clearTimeout(this.debounce);
-    this.debounce = setTimeout(() => {
-      this.ingestFile(filePath)
-        .then(() => this.emitSessions())
-        .catch((err) => {
-          // Fail loud: a parse/read error is a signal, not something to swallow.
+  // A file changed (or the watcher fired). Mark it dirty and arm a single flush.
+  // Coalescing by SET — not by re-targeting one shared timer at the latest file —
+  // is the whole point: the previous design cleared the pending timer on every
+  // change, so a write to ANY file cancelled a pending ingest of ANOTHER and only
+  // the last-changed file survived. Under concurrent multi-session activity (the
+  // recursive watch sees the whole tree) that deferred each session's emit until
+  // the tree went quiet — i.e. the card only updated when the turn ended.
+  // Public so tests can simulate watch events deterministically.
+  scheduleScan(filePath: string): void {
+    this.dirty.add(filePath);
+    if (this.debounce != null) return; // a flush is already armed; it takes the whole set
+    this.debounce = setTimeout(() => void this.flushDirty(), 80);
+  }
+
+  /** Ingest every file dirtied since the last flush, then emit once. Public so
+   *  tests can drive coalescing without depending on the fs watcher's timing. */
+  async flushDirty(): Promise<void> {
+    if (this.debounce != null) {
+      clearTimeout(this.debounce);
+      this.debounce = null;
+    }
+    const files = [...this.dirty];
+    this.dirty.clear();
+    await Promise.all(
+      files.map((filePath) =>
+        // Fail loud per-file, but one bad file must not skip the others' emit.
+        this.ingestFile(filePath).catch((err) => {
           console.error(`[journal] ingest failed for ${filePath}:`, err);
-        });
-    }, 80);
+        }),
+      ),
+    );
+    this.emitSessions();
   }
 
   /** Public so tests can drive ingest deterministically without the fs watcher. */
@@ -315,6 +342,22 @@ export class JournalSessionSource implements SessionSource {
         const blocks: ContentBlock[] =
           typeof raw === "string" ? (raw.trim() !== "" ? [{ type: "text", text: raw }] : []) : (raw ?? []);
         this.applyContent(acc, blocks, entry.type, injected);
+        break;
+      }
+      case "queue-operation": {
+        // Out-of-turn input: Claude Code queues it as a `queue-operation`
+        // (enqueue) with the text in a top-level `content` string — NOT a `user`
+        // entry. Without this an out-of-turn prompt never updates lastPrompt, so
+        // the card keeps showing the previous prompt until (and unless) the
+        // queued item is later dequeued and re-logged as a normal user turn.
+        if (ts > acc.lastActivity) acc.lastActivity = ts;
+        if (entry.operation === "enqueue" && typeof entry.content === "string") {
+          const text = entry.content.trim();
+          // <task-notification> enqueues are machine-injected, not a human prompt.
+          if (text !== "" && !text.startsWith("<task-notification")) {
+            this.applyContent(acc, [{ type: "text", text }], "user", false);
+          }
+        }
         break;
       }
       default:

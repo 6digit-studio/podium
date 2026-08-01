@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { CursorSessionSource } from "./cursor.ts";
 import { JournalSessionSource } from "./journal.ts";
 import { OpencodeSessionSource } from "./opencode.ts";
+import { PiSessionSource } from "./pi.ts";
 import type { HarnessId, SessionSource } from "./types.ts";
 
 export interface DefaultSourcesOptions {
@@ -18,6 +19,8 @@ export interface DefaultSourcesOptions {
   backfillHours?: number;
   /** Override the OpenCode SQLite path. Default ~/.local/share/opencode/opencode.db. */
   opencodeDbPath?: string;
+  /** Override pi's sessions dir. Default ~/.pi/agent/sessions. */
+  piSessionsDir?: string;
 }
 
 /** A mounted source plus the harness it serves — lets callers label banners and
@@ -32,10 +35,15 @@ export function defaultOpencodeDbPath(): string {
   return join(homedir(), ".local", "share", "opencode", "opencode.db");
 }
 
+export function defaultPiSessionsDir(): string {
+  return join(homedir(), ".pi", "agent", "sessions");
+}
+
 /**
  * Assemble the default session sources. Claude Code and Cursor are always
- * mounted; OpenCode is mounted only when its DB exists on disk (a missing DB is
- * a no-op, not an error). Returned freshest-config-first; order is not load-bearing.
+ * mounted; OpenCode is mounted only when its DB exists on disk, and pi only when
+ * its sessions dir exists (a missing one is a no-op, not an error). Returned
+ * freshest-config-first; order is not load-bearing.
  */
 export function defaultSessionSources(options: DefaultSourcesOptions = {}): MountedSource[] {
   const backfillHours = options.backfillHours ?? 48;
@@ -61,6 +69,15 @@ export function defaultSessionSources(options: DefaultSourcesOptions = {}): Moun
         dbPath: opencodeDbPath,
         backfillMinutes: backfillHours * 60,
       }),
+    });
+  }
+
+  const piSessionsDir = options.piSessionsDir ?? defaultPiSessionsDir();
+  if (existsSync(piSessionsDir)) {
+    mounted.push({
+      harness: "pi",
+      label: "pi",
+      source: new PiSessionSource({ sessionsDir: piSessionsDir, backfillHours }),
     });
   }
 

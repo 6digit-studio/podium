@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { MockChromeContract } from "../../src/contract/mock.ts";
 import type { Session } from "../../src/contract/types.ts";
 import { PodiumServer } from "../../src/api/server.ts";
-import { PodiumClient } from "../../src/client/podium-client.ts";
+import { PodiumClient, type SubscribeHandlers, type SubscribeOptions } from "../../src/client/podium-client.ts";
 import { FileTranscriptReader } from "../../src/transcript/index.ts";
 import { FakeSource, sessionRecord } from "../support/fake-source.ts";
 
@@ -127,5 +127,93 @@ describe("PodiumClient (full loop: client → server → source)", () => {
     await new Promise((r) => setTimeout(r, 30));
     const toolCount = events.filter((k) => k === "tool").length;
     expect(toolCount).toBe(1); // the post-close emit was not delivered
+  });
+});
+
+// A hand-driven WebSocket so tests own the socket lifecycle — including the
+// half-open case a real socket can't be coaxed into on demand: open succeeds,
+// then messages silently stop with no `close`/`error` ever firing.
+class MockWebSocket {
+  static instances: MockWebSocket[] = [];
+  readyState = 0; // CONNECTING
+  private listeners: Record<string, Array<(e: unknown) => void>> = {};
+
+  constructor(public url: string) {
+    MockWebSocket.instances.push(this);
+    setTimeout(() => this.fireOpen(), 0); // async open, like the real thing
+  }
+  addEventListener(type: string, cb: (e: unknown) => void): void {
+    (this.listeners[type] ??= []).push(cb);
+  }
+  private dispatch(type: string, e: unknown): void {
+    for (const cb of this.listeners[type] ?? []) cb(e);
+  }
+  fireOpen(): void {
+    if (this.readyState !== 0) return;
+    this.readyState = 1; // OPEN
+    this.dispatch("open", {});
+  }
+  fireMessage(data: unknown): void {
+    this.dispatch("message", { data: JSON.stringify(data) });
+  }
+  close(): void {
+    if (this.readyState === 3) return;
+    this.readyState = 3; // CLOSED
+    this.dispatch("close", {});
+  }
+}
+
+describe("PodiumClient.subscribe liveness watchdog (half-open reconnect)", () => {
+  function subscribeWithMock(handlers: SubscribeHandlers, options: SubscribeOptions) {
+    MockWebSocket.instances = [];
+    const client = new PodiumClient({
+      baseUrl: "http://127.0.0.1:1",
+      token: TOKEN,
+      webSocketImpl: MockWebSocket as unknown as typeof WebSocket,
+    });
+    return client.subscribe(handlers, options);
+  }
+
+  test("a silently half-open socket is detected and force-reconnected", async () => {
+    // Regression pin: before the watchdog, a socket that opened and then went
+    // silent (no `close`/`error`) left the surface frozen on its last snapshot
+    // forever — the "nodes stop updating, refresh fixes it" bug. The server
+    // pushes a snapshot every ~5s, so sustained silence == a dead socket.
+    let staleSilentMs = 0;
+    const sub = subscribeWithMock(
+      { onEvent: () => {}, onStale: (ms) => (staleSilentMs = ms) },
+      { staleTimeoutMs: 30, staleCheckIntervalMs: 10, reconnectDelayMs: 1 },
+    );
+    try {
+      await waitFor(() => MockWebSocket.instances[0]?.readyState === 1); // first socket opened
+      // ...then it goes silent. The watchdog should force it closed and reconnect.
+      await waitFor(() => MockWebSocket.instances.length >= 2, 500);
+      expect(MockWebSocket.instances.length).toBeGreaterThanOrEqual(2);
+      expect(MockWebSocket.instances[0]?.readyState).toBe(3); // old socket was force-closed
+      expect(staleSilentMs).toBeGreaterThan(30);
+    } finally {
+      sub.close();
+    }
+  });
+
+  test("a socket that keeps receiving messages is never force-reconnected", async () => {
+    let stale = 0;
+    const sub = subscribeWithMock(
+      { onEvent: () => {}, onStale: () => (stale += 1) },
+      { staleTimeoutMs: 60, staleCheckIntervalMs: 10, reconnectDelayMs: 1 },
+    );
+    try {
+      await waitFor(() => MockWebSocket.instances[0]?.readyState === 1);
+      // Keep the socket alive with a message every 20ms — silence never reaches 60ms.
+      const pulse = setInterval(() => {
+        MockWebSocket.instances[0]?.fireMessage({ kind: "sessions", sessions: [] });
+      }, 20);
+      await new Promise((r) => setTimeout(r, 150));
+      clearInterval(pulse);
+      expect(MockWebSocket.instances.length).toBe(1); // no reconnect
+      expect(stale).toBe(0);
+    } finally {
+      sub.close();
+    }
   });
 });

@@ -34,6 +34,13 @@ export interface TranscriptMessage {
    * loop), not a human prompt. Lets consumers hide the noise.
    */
   isToolResult: boolean;
+  /**
+   * True when this is an out-of-turn / queued human prompt — Claude Code logs it
+   * as a `queue-operation` (enqueue), not a `user` entry. Surfaced so it isn't
+   * invisible; flagged so consumers can style it and so the parser can drop the
+   * queued copy if the same text later reappears as a normal dequeued turn.
+   */
+  queued?: boolean;
 }
 
 export type ConversationKind = "root" | "subagent";

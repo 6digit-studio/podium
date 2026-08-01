@@ -42,6 +42,9 @@ export interface SubscribeHandlers {
   onEvent: (event: PodiumEvent) => void;
   onOpen?: () => void;
   onError?: (error: Error) => void;
+  /** A silently-dead (half-open) socket was detected and is being force-reconnected.
+   *  `silentMs` is how long the socket went without a single message. */
+  onStale?: (silentMs: number) => void;
 }
 
 export interface SubscribeOptions {
@@ -49,6 +52,12 @@ export interface SubscribeOptions {
   reconnect?: boolean;
   /** Delay before a reconnect attempt (ms). Default 1000. */
   reconnectDelayMs?: number;
+  /** Treat the socket as dead after this long without any message, and force a
+   *  reconnect. The server pushes a full sessions snapshot every source tick
+   *  (~5s), so a few missed ticks means the socket is half-open. Default 15000. */
+  staleTimeoutMs?: number;
+  /** How often the liveness watchdog checks for silence (ms). Default 5000. */
+  staleCheckIntervalMs?: number;
 }
 
 /** A live subscription. Call `close()` to stop (and prevent reconnects). */
@@ -107,18 +116,35 @@ export class PodiumClient {
   subscribe(handlers: SubscribeHandlers, options: SubscribeOptions = {}): EventSubscription {
     const reconnect = options.reconnect ?? true;
     const reconnectDelayMs = options.reconnectDelayMs ?? 1000;
+    const staleTimeoutMs = options.staleTimeoutMs ?? 15_000;
+    const staleCheckIntervalMs = options.staleCheckIntervalMs ?? 5_000;
     const wsUrl = `${this.baseUrl.replace(/^http/, "ws")}/events?token=${encodeURIComponent(this.token)}`;
 
     let closed = false;
     let socket: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let staleTimer: ReturnType<typeof setInterval> | null = null;
+    // The heart of the liveness watchdog: the wall-clock time of the last sign of
+    // life from the socket. A half-open socket (TCP-dead, no `close`/`error`
+    // fired — laptop sleep, network blip, a paused server) simply stops updating
+    // this, and the watchdog below force-reconnects when it goes stale. Without
+    // it the surface freezes on its last snapshot until a manual page refresh.
+    let lastActivityAt = Date.now();
+    const markAlive = () => {
+      lastActivityAt = Date.now();
+    };
 
     const connect = () => {
       if (closed) return;
       const ws = new this.webSocketImpl(wsUrl);
       socket = ws;
-      ws.addEventListener("open", () => handlers.onOpen?.());
+      markAlive(); // the handshake itself counts, so the watchdog doesn't fire mid-connect
+      ws.addEventListener("open", () => {
+        markAlive();
+        handlers.onOpen?.();
+      });
       ws.addEventListener("message", (event) => {
+        markAlive();
         try {
           handlers.onEvent(JSON.parse(String((event as MessageEvent).data)) as PodiumEvent);
         } catch (cause) {
@@ -132,12 +158,29 @@ export class PodiumClient {
       });
     };
 
+    const checkStale = () => {
+      if (closed || !reconnect || socket == null) return;
+      // Only a socket that believes it is OPEN can be silently half-open. While
+      // CONNECTING or already CLOSING/CLOSED, the normal close→reconnect path owns
+      // the lifecycle and firing here would double-reconnect.
+      if (socket.readyState !== 1 /* WebSocket.OPEN */) return;
+      const silentMs = Date.now() - lastActivityAt;
+      if (silentMs <= staleTimeoutMs) return;
+      // Silent death. Force the socket closed — its `close` handler schedules the
+      // reconnect. Reset the clock so we don't re-fire before the new socket opens.
+      handlers.onStale?.(silentMs);
+      markAlive();
+      socket.close();
+    };
+
     connect();
+    staleTimer = setInterval(checkStale, staleCheckIntervalMs);
 
     return {
       close: () => {
         closed = true;
         if (reconnectTimer != null) clearTimeout(reconnectTimer);
+        if (staleTimer != null) clearInterval(staleTimer);
         socket?.close();
       },
     };

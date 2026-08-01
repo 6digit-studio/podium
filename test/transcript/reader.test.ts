@@ -102,6 +102,59 @@ describe("parseTranscript", () => {
   });
 });
 
+describe("parseTranscript — out-of-turn / queued input", () => {
+  // Claude Code logs out-of-turn input as a `queue-operation` (enqueue) with the
+  // text in a top-level `content` string — NOT a `user` entry. Cancelled ones are
+  // never re-logged, so without surfacing the enqueue they are invisible.
+  test("surfaces a cancelled (never-redelivered) out-of-turn message", () => {
+    const doc = parseTranscript(
+      [
+        JSON.stringify({ type: "user", uuid: "u1", sessionId: "s", message: { role: "user", content: "first" } }),
+        JSON.stringify({ type: "queue-operation", operation: "enqueue", timestamp: "2026-06-29T11:00:00Z", sessionId: "s", content: "wait, also check this" }),
+        JSON.stringify({ type: "queue-operation", operation: "remove", timestamp: "2026-06-29T11:00:05Z", sessionId: "s" }),
+      ].join("\n"),
+    );
+    const queued = doc.messages.filter((m) => m.queued);
+    expect(queued.length).toBe(1);
+    expect(queued[0]!.role).toBe("user");
+    expect(queued[0]!.text).toBe("wait, also check this");
+    expect(queued[0]!.isToolResult).toBe(false);
+  });
+
+  test("ignores machine-injected <task-notification> enqueues", () => {
+    const doc = parseTranscript(
+      JSON.stringify({ type: "queue-operation", operation: "enqueue", sessionId: "s", content: "<task-notification>\n<task-id>abc</task-id>\n</task-notification>" }),
+    );
+    expect(doc.messages.length).toBe(0);
+  });
+
+  test("ignores dequeue/remove operations (no content)", () => {
+    const doc = parseTranscript(
+      [
+        JSON.stringify({ type: "queue-operation", operation: "dequeue", sessionId: "s" }),
+        JSON.stringify({ type: "queue-operation", operation: "remove", sessionId: "s" }),
+      ].join("\n"),
+    );
+    expect(doc.messages.length).toBe(0);
+  });
+
+  test("dedupes a queued message that is later delivered verbatim as a normal turn", () => {
+    // enqueue → (dequeued at turn boundary) re-logged verbatim as a real user turn.
+    // The queued copy must be dropped so it isn't shown twice; the delivered turn stays.
+    const doc = parseTranscript(
+      [
+        JSON.stringify({ type: "queue-operation", operation: "enqueue", timestamp: "2026-06-29T11:00:00Z", sessionId: "s", content: "do the thing" }),
+        JSON.stringify({ type: "assistant", uuid: "a1", sessionId: "s", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } }),
+        JSON.stringify({ type: "queue-operation", operation: "dequeue", timestamp: "2026-06-29T11:00:10Z", sessionId: "s" }),
+        JSON.stringify({ type: "user", uuid: "u2", timestamp: "2026-06-29T11:00:10Z", sessionId: "s", message: { role: "user", content: "do the thing" } }),
+      ].join("\n"),
+    );
+    const matches = doc.messages.filter((m) => m.text === "do the thing");
+    expect(matches.length).toBe(1);
+    expect(matches[0]!.queued).toBeFalsy(); // the delivered turn is kept, not the queued copy
+  });
+});
+
 describe("TranscriptTail", () => {
   test("emits only newly-appended messages by default", async () => {
     const dir = await mkdtemp(join(tmpdir(), "podium-tail-"));

@@ -18,3 +18,4 @@ export {
 } from "./conversations.ts";
 export { FileTranscriptReader } from "./file-reader.ts";
 export { OpencodeTranscriptReader, type OpencodeTranscriptReaderOptions } from "./opencode-reader.ts";
+export { PiTranscriptReader } from "./pi-reader.ts";

@@ -62,6 +62,30 @@ describe("JournalSessionSource ingestion", () => {
     );
   });
 
+  test("an out-of-turn (queue-operation) message updates lastPrompt", async () => {
+    // Out-of-turn input is logged as `queue-operation`/enqueue, not a `user`
+    // entry. Without handling it the card kept showing the previous prompt.
+    await withProjects(
+      {
+        "p/s3.jsonl": [
+          entry({ type: "user", sessionId: "s3", cwd: "/r", timestamp: new Date(T0).toISOString(), message: { role: "user", content: "first prompt" } }),
+          entry({ type: "assistant", sessionId: "s3", timestamp: new Date(T0 + 1000).toISOString(), message: { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_path: "x.ts" } }], stop_reason: "tool_use" } }),
+          // user interjects while the assistant is working:
+          entry({ type: "queue-operation", operation: "enqueue", sessionId: "s3", timestamp: new Date(T0 + 1500).toISOString(), content: "actually, do this instead" }),
+          // a machine-injected background notification must NOT become the prompt:
+          entry({ type: "queue-operation", operation: "enqueue", sessionId: "s3", timestamp: new Date(T0 + 1600).toISOString(), content: "<task-notification>\n<task-id>z</task-id>\n</task-notification>" }),
+        ].join("\n") + "\n",
+      },
+      async (dir) => {
+        const source = new JournalSessionSource({ projectsDir: dir, now: clock(T0 + 2000) });
+        await source.start();
+        const [s] = source.snapshot();
+        source.stop();
+        expect(s!.lastPrompt).toBe("actually, do this instead");
+      },
+    );
+  });
+
   test("an unanswered tool_use makes the session blocked", async () => {
     await withProjects(
       {
@@ -179,6 +203,29 @@ describe("JournalSessionSource live events", () => {
         if (tool.kind === "tool") {
           expect(tool.tool).toMatchObject({ sessionId: "s5", tool: "Edit", target: "a.ts", oldText: "x", newText: "y" });
         }
+      },
+    );
+  });
+
+  test("a change to one file does not cancel a pending ingest of another", async () => {
+    // Regression: scheduleScan used a single shared timer re-targeted at the
+    // latest file, so two files changing in the same window left only the last
+    // one ingested — deferring the other session's emit until activity lulled.
+    await withProjects(
+      {
+        "p/a.jsonl": entry({ type: "user", sessionId: "a", cwd: "/r/a", timestamp: new Date(T0).toISOString(), message: { role: "user", content: "prompt A" } }) + "\n",
+        "p/b.jsonl": entry({ type: "user", sessionId: "b", cwd: "/r/b", timestamp: new Date(T0).toISOString(), message: { role: "user", content: "prompt B" } }) + "\n",
+      },
+      async (dir) => {
+        const source = new JournalSessionSource({ projectsDir: dir, now: clock(T0 + 100) });
+        // Simulate the watcher seeing both files change in the same window.
+        source.scheduleScan(join(dir, "p/a.jsonl"));
+        source.scheduleScan(join(dir, "p/b.jsonl"));
+        await source.flushDirty(); // deterministic flush of the whole dirty set
+        source.stop();
+
+        const ids = source.snapshot().map((s) => s.sessionId).sort();
+        expect(ids).toEqual(["a", "b"]); // BOTH ingested — neither dropped
       },
     );
   });

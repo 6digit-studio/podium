@@ -39,6 +39,13 @@ import { TranscriptUnavailable, type ConversationRef, type ConversationTree, typ
 import { extractToken, tokenMatches } from "./auth.ts";
 import { MemoryAuditLog, type AuditSink } from "./audit.ts";
 
+// Boot identity: changes every time this server process starts. Subscribers (the
+// Cordial narrator, the achievement judge, the arbiter's face) probe /health to
+// tell a RESTARTED Podium from a quiet stretch — the 2026-07-05 deaf-link shape
+// where a clean WS close fired no error and the same URL looked like "nothing
+// happened".
+const PODIUM_BOOT_ID = crypto.randomUUID();
+
 export interface PodiumServerOptions {
   /** Where sessions are read from (the disk journal source today). */
   source: SessionSource;
@@ -193,7 +200,7 @@ export class PodiumServer {
     const path = url.pathname;
 
     if (path === "/health" && request.method === "GET") {
-      return json({ ok: true });
+      return json({ ok: true, bootId: PODIUM_BOOT_ID });
     }
 
     // Unauthenticated mode: no token configured → skip the check entirely (localhost-

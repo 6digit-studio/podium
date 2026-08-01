@@ -15,14 +15,19 @@ import type { ChromeContract } from "./contract/types.ts";
 import { MockChromeContract } from "./contract/mock.ts";
 import { UnixSocketChromeContract } from "./contract/socket.ts";
 import { discoverSupacodeSocket } from "./contract/discover.ts";
-import { CompositeSessionSource, defaultOpencodeDbPath, defaultSessionSources } from "./source/index.ts";
+import { CompositeSessionSource, defaultOpencodeDbPath, defaultPiSessionsDir, defaultSessionSources } from "./source/index.ts";
+import { AuthoritativeStatusSource } from "./source/authoritative-status.ts";
 import type { TranscriptReader } from "./transcript/index.ts";
-import { FileTranscriptReader, OpencodeTranscriptReader } from "./transcript/index.ts";
+import { FileTranscriptReader, OpencodeTranscriptReader, PiTranscriptReader } from "./transcript/index.ts";
 import { mintToken, PodiumServer } from "./api/index.ts";
 
 const mounted = defaultSessionSources();
 const sourceLabels = mounted.map((m) => m.label);
-const source = new CompositeSessionSource(mounted.map((m) => m.source));
+// Wrap the disk projection so an authoritative Stop-hook transition can override the
+// derived status (see AuthoritativeStatusSource). The server's /transitions ingest
+// feeds `authStatus.record`.
+const authStatus = new AuthoritativeStatusSource(new CompositeSessionSource(mounted.map((m) => m.source)));
+const source = authStatus;
 
 // Transcript readers: file-backed for the on-disk harnesses; DB-backed for
 // OpenCode when its DB is present (mirrors which sources got mounted).
@@ -35,6 +40,9 @@ if (existsSync(opencodeDbPath)) {
   transcriptReaders.opencode = new OpencodeTranscriptReader({
     db: new Database(opencodeDbPath, { readonly: true }),
   });
+}
+if (existsSync(defaultPiSessionsDir())) {
+  transcriptReaders.pi = new PiTranscriptReader();
 }
 await source.start();
 
@@ -71,18 +79,21 @@ if (process.env.PODIUM_MOCK === "1") {
   chrome = new UnixSocketChromeContract({ socketPath: supacodeSocketPath });
 }
 
-const token = mintToken();
+// Auth: opt-in only. PODIUM_TOKEN set → require it; unset → serve UNAUTHENTICATED on
+// localhost (the default for shared local infra — see server.ts security posture).
+const token = process.env.PODIUM_TOKEN ?? "";
 const server = new PodiumServer({
   source,
   chrome,
   token,
   transcriptReaders,
+  onTransition: (transition) => authStatus.record(transition),
   port: Number.parseInt(process.env.PODIUM_PORT ?? "7878", 10),
 });
 
 console.error(`[podium] listening on ${server.url}`);
 console.error(`[podium] serving ${source.snapshot().length} sessions (${sourceLabels.join(" + ")})`);
-console.error(`[podium] token: ${token}`);
+console.error(token === "" ? "[podium] auth: UNAUTHENTICATED (localhost-trusted)" : `[podium] token: ${token}`);
 
 const shutdown = () => {
   console.error("[podium] shutting down");

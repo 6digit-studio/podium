@@ -24,6 +24,9 @@ interface RawEntry {
   cwd?: string;
   isSidechain?: boolean;
   agentId?: string;
+  // queue-operation entries (out-of-turn input) carry these instead of `message`.
+  operation?: string;
+  content?: unknown;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   message?: any;
 }
@@ -46,6 +49,28 @@ function renderResultContent(content: unknown): string {
 
 /** Collapse one raw entry into a TranscriptMessage, or null if it isn't a conversation turn. */
 function normalize(raw: RawEntry): TranscriptMessage | null {
+  // Out-of-turn / queued human input: Claude Code logs it as a `queue-operation`
+  // (enqueue) with the text in a top-level `content` string — NOT a `user` entry
+  // with a `message`. Without this it's invisible until (and unless) it's later
+  // dequeued and re-logged as a normal user turn — and cancelled ones never are.
+  if (raw.type === "queue-operation") {
+    if (raw.operation !== "enqueue") return null;
+    const text = typeof raw.content === "string" ? raw.content.trim() : "";
+    // <task-notification> enqueues are machine-injected (background-task
+    // completions), not a human prompt.
+    if (text === "" || text.startsWith("<task-notification")) return null;
+    return {
+      uuid: typeof raw.uuid === "string" ? raw.uuid : "",
+      role: "user",
+      timestamp: typeof raw.timestamp === "string" ? raw.timestamp : null,
+      text,
+      thinking: null,
+      toolUses: [],
+      isToolResult: false,
+      queued: true,
+    };
+  }
+
   const message = raw.message;
   if (message == null) return null;
   const role: unknown = message.role ?? raw.type;
@@ -123,7 +148,16 @@ export function parseTranscript(text: string): TranscriptDocument {
     if (message != null) messages.push(message);
   }
 
-  return { messages, sessionId, agentId, isSubAgent, cwd, skippedLines };
+  // A queued message that was actually delivered reappears verbatim as a normal
+  // user turn (at the dequeue point). Drop the queued copy in that case so it
+  // isn't shown twice — keep it only when it never reappeared (cancelled before
+  // delivery, which is otherwise the sole record of what the user typed).
+  const deliveredPrompts = new Set(
+    messages.filter((m) => !m.queued && !m.isToolResult && m.role === "user" && m.text !== "").map((m) => m.text),
+  );
+  const deduped = messages.filter((m) => !(m.queued && deliveredPrompts.has(m.text)));
+
+  return { messages: deduped, sessionId, agentId, isSubAgent, cwd, skippedLines };
 }
 
 export interface TranscriptTailOptions {
