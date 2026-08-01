@@ -104,20 +104,54 @@ HARD RULES — this is doctrine:
 - Output ONLY the gist and (if present) the verbatim ask. No headers, no labels, no preamble, no commentary about what you are doing.`;
 
 /**
- * DE-WATER the raw last assistant message through the signal-inference model (cloud Hy3 via
- * OpenRouter — see signal-inference.ts) down to a terse gist + the verbatim final ask. This is
- * best-effort compression layered ON TOP of the raw message: the raw is the FLOOR. On ANY
- * failure — endpoint unreachable, non-2xx, timeout, malformed/empty response — we return the
- * RAW message unchanged (never worse than shipping the full message, never a throw, never a
- * block).
+ * A card tail plus the ONE fact the reader needs about it: are these the worker's own words,
+ * or a machine's summary of them? Anything that renders a tail must carry this flag through —
+ * an unmarked paraphrase is the bug this type exists to make unrepresentable.
+ */
+export type Tail = { text: string; compressed: boolean };
+
+/**
+ * The verbatim threshold. At or below this many characters the message ships EXACTLY as the
+ * worker wrote it and no LLM is consulted at all; above it, compression is allowed — and
+ * whatever comes back is marked as not-verbatim on the card.
+ *
+ * Read at CALL time so a re-config takes effect without a restart and tests can vary it.
+ */
+function verbatimMaxChars(): number {
+  const n = Number.parseInt(process.env.SIGNAL_VERBATIM_MAX_CHARS ?? "1000", 10);
+  return Number.isFinite(n) && n >= 0 ? n : 1000;
+}
+
+/**
+ * The tail for a raw last assistant message.
+ *
+ * THE RULING (Lars 2026-08-02) — this function used to hand the raw message to an LLM and ship
+ * the LLM's output as the tail, unmarked. A worker's literal `PONG` reached the Arbiter as
+ * "Sent PONG as a keepalive/connectivity acknowledgment", and once as "No clear content." —
+ * a flat lie about a message that had perfectly clear content. Calling the raw "the floor on
+ * failure" hid the real behaviour: on SUCCESS the worker's words were replaced, silently, and
+ * the Arbiter had no way to know it was reading a paraphrase.
+ *
+ * So:
+ *   • at or below the verbatim threshold → the worker's EXACT words, no LLM, no cost, no risk;
+ *   • above it → compression is allowed, but the result is MARKED `compressed: true` so the
+ *     card says plainly that it is not verbatim and names how to get the raw (prose);
+ *   • any failure, or a degenerate//non-shortening answer → the raw, verbatim.
+ *
+ * Never a silent paraphrase, at any length. The full raw always stays reachable via
+ * `prose session <id>` — the card is a peek, never the record.
  *
  * Endpoint/model come from the shared module (env: SIGNAL_INFER_URL / SIGNAL_INFER_MODEL);
- * timeout via SIGNAL_COMPRESS_TIMEOUT_MS; set SIGNAL_COMPRESS_DISABLE=1 to skip the LLM
- * entirely and always ship raw.
+ * timeout via SIGNAL_COMPRESS_TIMEOUT_MS; SIGNAL_COMPRESS_DISABLE=1 forces verbatim always.
  */
-export async function compressLastAssistantMessage(raw: string): Promise<string> {
-  if (process.env.SIGNAL_COMPRESS_DISABLE === "1") return raw;
-  if (!raw || !raw.trim()) return raw;
+export async function compressLastAssistantMessage(raw: string): Promise<Tail> {
+  const verbatim = (text: string): Tail => ({ text, compressed: false });
+  if (!raw || !raw.trim()) return verbatim(raw);
+  if (process.env.SIGNAL_COMPRESS_DISABLE === "1") return verbatim(raw);
+  // THE THRESHOLD: short messages are already their own gist. Compressing "PONG" cannot
+  // make it terser — it can only make it wrong, and it bills us for the privilege.
+  if (raw.trim().length <= verbatimMaxChars()) return verbatim(raw);
+
   const timeoutMs = Number.parseInt(process.env.SIGNAL_COMPRESS_TIMEOUT_MS ?? String(DEFAULT_COMPRESS_TIMEOUT_MS), 10);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -130,10 +164,17 @@ export async function compressLastAssistantMessage(raw: string): Promise<string>
       ],
       signal: controller.signal,
     });
-    return out.trim();
+    const gist = out.trim();
+    // "No clear content." about a message we KNOW has content is the compressor lying, not a
+    // finding — it reached the Arbiter that way at least once. A tail that says nothing is
+    // strictly worse than the words themselves, so refuse it and ship the raw.
+    if (!gist || /^no clear content\.?$/i.test(gist)) return verbatim(raw);
+    // A "compression" that didn't shorten anything bought nothing and cost accuracy.
+    if (gist.length >= raw.trim().length) return verbatim(raw);
+    return { text: gist, compressed: true };
   } catch {
     // Unreachable endpoint, non-2xx, abort (timeout), empty content, network error — all → raw.
-    return raw;
+    return verbatim(raw);
   } finally {
     clearTimeout(timer);
   }
@@ -157,16 +198,20 @@ export type Card = {
   /** The subject session's harness-native id (the conversation → prose/journal lookup). */
   harnessSessionId?: string;
   /**
-   * The subject session's LAST ASSISTANT MESSAGE, DE-WATERED — a terse gist plus the final
-   * ask/question kept verbatim — the peek at WHAT was said so the Arbiter can classify the
-   * turn (done vs a prose question vs blocked) WITHOUT a separate zmx-history/journal read.
-   * Compressed by the signal-inference model at the engine (see `readLastAssistantMessage` →
-   * `compressLastAssistantMessage`), never by the dumb Stop hook. Falls back to the RAW,
-   * full message if the LLM is unreachable/errors/times out, and is omitted entirely when the
-   * journal isn't written yet — both graceful fallbacks, the raw is always the floor. The full
-   * raw message stays reachable to the Arbiter via prose/journal on demand.
+   * The subject session's LAST ASSISTANT MESSAGE — the peek at WHAT was said so the Arbiter
+   * can classify the turn (done vs a prose question vs blocked) WITHOUT a separate
+   * zmx-history/journal read. VERBATIM by default: at or below the verbatim threshold these
+   * are the worker's exact words and no LLM ever saw them. Omitted entirely when the journal
+   * isn't written yet. The full raw message always stays reachable via `prose session <id>`.
    */
   lastMessage?: string;
+  /**
+   * TRUE only when `lastMessage` is a machine summary rather than the worker's own words.
+   * The card renders a loud not-verbatim marker in that case — a reader must never mistake a
+   * paraphrase for a quote (Lars 2026-08-02: a literal "PONG" arrived as "Sent PONG as a
+   * keepalive/connectivity acknowledgment"). Absent/false means: these are the actual words.
+   */
+  lastMessageCompressed?: boolean;
 };
 
 /**
@@ -188,11 +233,19 @@ function describeCard(c: Card): string {
   const src = c.source ? ` · via ${c.source}` : "";
   const note = c.note ? ` — ${c.note}` : "";
   const header = `⚡ ${c.name}${val} (${c.kind}${tk})${src}${note}${identityTail(c)}`;
-  // The last assistant message rides BELOW the card header — DE-WATERED (gist + verbatim final
-  // ask) when the signal-inference model compressed it, or the RAW full message on fallback — the peek that
-  // lets the Arbiter classify done/blocked/asked-a-question without a separate read. Omitted
-  // entirely when unavailable (journal not yet written).
-  const said = c.lastMessage ? `\n    ↳ last message ⤵\n${c.lastMessage}` : "";
+  // The last assistant message rides BELOW the card header — the peek that lets the Arbiter
+  // classify done/blocked/asked-a-question without a separate read. Omitted entirely when
+  // unavailable (journal not yet written).
+  //
+  // THE LABEL IS NOT DECORATION. A verbatim tail is the worker's own words and says so; a
+  // compressed tail says, loudly, that it is a machine summary and names the one command that
+  // returns the real words. The Arbiter quotes these tails to Lars, so an unmarked paraphrase
+  // becomes a fabricated quote two hops later — which is exactly what happened on 2026-08-02.
+  const said = c.lastMessage
+    ? c.lastMessageCompressed
+      ? `\n    ↳ last message — ⚠ MACHINE SUMMARY, NOT VERBATIM${c.harnessSessionId ? ` · raw: prose session ${c.harnessSessionId}` : ""} ⤵\n${c.lastMessage}`
+      : `\n    ↳ last message (verbatim) ⤵\n${c.lastMessage}`
+    : "";
   return `${header}${said}`;
 }
 
@@ -248,7 +301,7 @@ export function extractLastAssistantFromProseText(text: string): string | null {
  * De-watering ONLY — it never pre-chews judgment or decides relevance: whether a session is
  * done, blocked, or asking a question stays the ARBITER's call, made on the (de-watered) words.
  */
-export async function readLastAssistantMessage(harnessSessionId: string): Promise<string | null> {
+export async function readLastAssistantMessage(harnessSessionId: string): Promise<Tail | null> {
   if (!harnessSessionId) return null;
   // BOUNDED RETRY (Lars 2026-08-01): the pi extension fires agent_settled the moment
   // the response is done, but the journal's last-message write can lag a beat — so a
@@ -263,7 +316,7 @@ export async function readLastAssistantMessage(harnessSessionId: string): Promis
   return null;
 }
 
-async function readOnce(harnessSessionId: string): Promise<string | null> {
+async function readOnce(harnessSessionId: string): Promise<Tail | null> {
   try {
     const proc = spawn([PROSE_BIN, "session", harnessSessionId, "--turns", "1", "--json"], { stdout: "pipe", stderr: "pipe" });
     const timer = setTimeout(() => {
@@ -286,7 +339,7 @@ async function readOnce(harnessSessionId: string): Promise<string | null> {
     if (!json.text) return null;
     const raw = extractLastAssistantFromProseText(json.text);
     if (raw == null) return null;
-    // ← summarizer seam, filled: de-water through the signal-inference model; raw is the floor on failure.
+    // Verbatim below the threshold (no LLM at all); above it, a MARKED machine summary.
     return await compressLastAssistantMessage(raw);
   } catch {
     return null;
@@ -524,7 +577,7 @@ export function startTurnEndWake(): { stop: () => void } {
     // Enrich the DUMB Stop signal HERE in the engine: attach the RAW last assistant message
     // so the card can be classified without a separate read. Best-effort — a null (journal
     // not yet written, no journal for this session) just ships the card WITHOUT the tail.
-    const lastMessage = (await readLastAssistantMessage(session.sessionId)) ?? undefined;
+    const tail = await readLastAssistantMessage(session.sessionId);
     push({
       name: "session-turn-end",
       kind: "measured",
@@ -536,12 +589,17 @@ export function startTurnEndWake(): { stop: () => void } {
       // as the compact identity tail so a signal resolves back to the actual work.
       zmxSession: session.zmxSession,
       harnessSessionId: session.sessionId,
-      lastMessage,
+      lastMessage: tail?.text,
+      lastMessageCompressed: tail?.compressed,
     });
     // Same gated turn-end → the War Room active-session tracker (Cordial signals bus).
     // Fire-and-forget, best-effort: never gates or delays the Arbiter sink push above.
     void fireTurnEndToBus(session.cwd, label, session.zmxSession, session.sessionId);
-    console.log(`[turn-end-wake] woke arbiter for ${t.sessionId} (${label})${lastMessage ? " (+last message)" : ""}`);
+    // Say WHICH kind of tail shipped — an operator reading this log should be able to tell a
+    // quote from a summary without opening the spool.
+    console.log(
+      `[turn-end-wake] woke arbiter for ${t.sessionId} (${label})${tail ? (tail.compressed ? " (+last message: MACHINE SUMMARY)" : " (+last message: verbatim)") : ""}`,
+    );
   }
 
   // --- the Podium connection (parallels death-wake: raw WS to standalone :7878) ---
