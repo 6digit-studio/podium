@@ -29,7 +29,7 @@
          HOME points home so the durable marker (~/.6digit-cordial/arbiter.json) and the
          agent spool (~/.6digit-cordial/agent-spool.jsonl) resolve. -->
     <key>PATH</key>
-    <string>/etc/profiles/per-user/larsde/bin:/Users/larsde/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>/Users/larsde/.local/bin:/etc/profiles/per-user/larsde/bin:/Users/larsde/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>HOME</key>
     <string>/Users/larsde</string>
   </dict>

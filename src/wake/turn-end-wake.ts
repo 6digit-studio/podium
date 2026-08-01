@@ -433,6 +433,12 @@ export function startTurnEndWake(): { stop: () => void } {
         return hold(`zmx list failed (${err instanceof Error ? err.message : String(err)})`);
       }
       if (!alive) return hold(`arbiter ${r.zmxSession} not alive in zmx list`);
+    } else if (r.transport === "herdr") {
+      // herdr: hold when the marked pane is gone. Deliverability itself (is the pane in
+      // `herdr agent list`?) is persona-send's job — its deliverHerdr validates against the
+      // API's own inventory and fails loud if the marker is stale, which puts the cards back
+      // on the buffer for the next tick. Here we only gate on the coordinate existing.
+      if (!r.herdrPane) return hold("no herdr pane marked");
     } else {
       // acp: hold when the persona has no hub coordinates…
       if (!r.acp) return hold("no ACP arbiter coords");
