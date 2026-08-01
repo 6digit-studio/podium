@@ -489,12 +489,16 @@ export function startTurnEndWake(): { stop: () => void } {
     const session = sessions.get(t.sessionId);
     const marker = readArbiterMarker();
     const arbiterClaudeId = marker?.claudeSessionId ?? null; // live loop-guard identity (zmx)
+    // pi-harness loop-guard identity: a pi Arbiter has no claudeSessionId — the marker
+    // carries piSessionId instead (same Podium sessionId, different harness env). The
+    // guard matches whichever the seat actually runs under.
+    const arbiterPiId = marker?.piSessionId ?? null;
     const arbiterZmxSession = marker?.zmxSession ?? null;
     // The ACP arbiter's live harness (claude) uuid, resolved from the persona registry —
     // the loop-guard identity for the ACP transport (see shouldWakeArbiter). null when the
     // active transport is zmx or the satellite hasn't stamped it yet.
     const arbiterHarnessId = resolvePersona("arbiter").harnessSessionId ?? null;
-    const { wake, why } = shouldWakeArbiter(session, t.ts, arbiterClaudeId, arbiterZmxSession, lastWokeForSession, arbiterHarnessId);
+    const { wake, why } = shouldWakeArbiter(session, t.ts, arbiterClaudeId ?? arbiterPiId, arbiterZmxSession, lastWokeForSession, arbiterHarnessId);
     if (!wake || !session) {
       console.log(`[turn-end-wake] ${t.sessionId} — not waking: ${why}`);
       return;
