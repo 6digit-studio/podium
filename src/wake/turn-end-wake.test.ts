@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { compressLastAssistantMessage, composeBrief, extractLastAssistantFromProseText, shouldWakeArbiter, type Card } from "./turn-end-wake";
+import { trimTailForBrief, composeBrief, extractLastAssistantFromProseText, shouldWakeArbiter, type Card } from "./turn-end-wake";
 
 const card = (name: string, value?: number | string): Card => ({ name, kind: "measured", value });
 
@@ -49,7 +49,7 @@ describe("enriched card — last assistant message rides below the header", () =
     expect(brief).toContain("↳ last message (verbatim) ⤵");
     expect(brief).toContain(msg);
     expect(brief).toContain("should I merge them now, or wait for review?");
-    expect(brief).not.toContain("MACHINE SUMMARY");
+    expect(brief).not.toContain("trimmed");
   });
 
   test("fallback-no-tail: a card without lastMessage renders cleanly, no marker", () => {
@@ -61,9 +61,9 @@ describe("enriched card — last assistant message rides below the header", () =
     expect(brief).not.toContain("↳ last message");
   });
 
-  test("a COMPRESSED tail is loudly marked as not-verbatim and names how to get the raw", () => {
-    // The Arbiter quotes these tails to Lars. An unmarked paraphrase becomes a fabricated
-    // quote two hops later — so the label is load-bearing, not decoration.
+  test("a TRIMMED tail says it is trimmed, names the cut, and points at the full tail", () => {
+    // The Arbiter quotes these tails to Lars. A trimmed tail read as complete is a misquote
+    // two hops later — so the label and the cut count are load-bearing, not decoration.
     const brief = composeBrief(
       [
         {
@@ -71,15 +71,16 @@ describe("enriched card — last assistant message rides below the header", () =
           kind: "measured",
           value: "koru",
           harnessSessionId: "3a46f24f-1111-2222-3333-444455556666",
-          lastMessage: "Reviewed five branches; all clean and green.",
-          lastMessageCompressed: true,
+          lastMessage: "So: land it or hold?",
+          lastMessageTrimmed: true,
+          lastMessageCutChars: 14231,
         },
       ],
       0,
     );
-    expect(brief).toContain("⚠ MACHINE SUMMARY, NOT VERBATIM");
-    expect(brief).toContain("raw: prose session 3a46f24f-1111-2222-3333-444455556666");
-    expect(brief).not.toContain("(verbatim)");
+    expect(brief).toContain("(verbatim, trimmed — 14231 chars cut");
+    expect(brief).toContain("full tail: prose session 3a46f24f-1111-2222-3333-444455556666");
+    expect(brief).toContain("So: land it or hold?"); // still his words
   });
 
   test("a short worker message reaches the brief as his exact word, unmarked", () => {
@@ -90,7 +91,7 @@ describe("enriched card — last assistant message rides below the header", () =
     );
     expect(brief).toContain("↳ last message (verbatim) ⤵\nPONG");
     expect(brief).not.toContain("keepalive");
-    expect(brief).not.toContain("MACHINE SUMMARY");
+    expect(brief).not.toContain("trimmed");
   });
 });
 
@@ -115,196 +116,100 @@ describe("extractLastAssistantFromProseText", () => {
   });
 });
 
-describe("compressLastAssistantMessage — verbatim below the threshold, MARKED above it", () => {
-  const realFetch = globalThis.fetch;
+describe("trimTailForBrief — the feed carries the worker's words, whole or trimmed, never a summary", () => {
   const savedEnv: Record<string, string | undefined> = {
-    SIGNAL_INFER_URL: process.env.SIGNAL_INFER_URL,
-    SIGNAL_INFER_MODEL: process.env.SIGNAL_INFER_MODEL,
-    SIGNAL_COMPRESS_TIMEOUT_MS: process.env.SIGNAL_COMPRESS_TIMEOUT_MS,
-    SIGNAL_COMPRESS_DISABLE: process.env.SIGNAL_COMPRESS_DISABLE,
     SIGNAL_VERBATIM_MAX_CHARS: process.env.SIGNAL_VERBATIM_MAX_CHARS,
+    SIGNAL_TAIL_TRIM_MAX_CHARS: process.env.SIGNAL_TAIL_TRIM_MAX_CHARS,
   };
-
   afterEach(() => {
-    globalThis.fetch = realFetch;
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
   });
 
-  // The compression-path tests below use a message far shorter than the real default
-  // threshold, so they must opt IN to compression explicitly. That is the point of the
-  // ruling: by default a message this size is never sent to a model at all.
-  const allowCompression = () => {
-    process.env.SIGNAL_VERBATIM_MAX_CHARS = "0";
-  };
+  const para = (tag: string, n: number) => `${tag}: ` + "x".repeat(n);
 
-  // A fake completions endpoint that echoes whatever `content` we hand it, and records the
-  // request so we can assert what was sent (model, and the RAW message as the user content).
-  const chatServer = (content: string, opts: { status?: number } = {}) => {
-    const seen: { url?: string; body?: any } = {};
-    globalThis.fetch = (async (url: any, init: any) => {
-      seen.url = String(url);
-      seen.body = JSON.parse(String(init?.body ?? "{}"));
-      return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
-        status: opts.status ?? 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }) as unknown as typeof fetch;
-    return seen;
-  };
-
-  const raw =
-    "I went through all five war-room branches and each one is clean, exactly +1/-0, tests green across the board after the rebase.\n\n" +
-    "Want me to write the registry spec next, or land these merges first?";
-
-  // ── THE RULING (Lars 2026-08-02): never silently paraphrase ──────────────────────
-  // A worker's literal "PONG" reached the Arbiter as "Sent PONG as a keepalive/connectivity
-  // acknowledgment", and once as "No clear content." These pin the rule that replaced it.
-
-  test("VERBATIM below the threshold: a short message is never sent to a model at all", async () => {
-    let called = false;
-    globalThis.fetch = (async () => {
-      called = true;
-      return new Response("{}");
-    }) as unknown as typeof fetch;
-    const out = await compressLastAssistantMessage("PONG");
+  test("VERBATIM below the threshold: a short message rides exactly as written", () => {
+    const out = trimTailForBrief("PONG");
     expect(out.text).toBe("PONG"); // his exact word, not a description of it
-    expect(out.compressed).toBe(false);
-    expect(called).toBe(false); // no LLM, no cost, no paraphrase risk
+    expect(out.trimmed).toBe(false);
+    expect(out.cutChars).toBe(0);
   });
 
-  test("VERBATIM at the threshold boundary: exactly-at-limit stays the worker's words", async () => {
+  test("VERBATIM at the boundary: exactly-at-limit is not trimmed", () => {
     process.env.SIGNAL_VERBATIM_MAX_CHARS = "20";
-    let called = false;
-    globalThis.fetch = (async () => {
-      called = true;
-      return new Response("{}");
-    }) as unknown as typeof fetch;
     const exactly20 = "12345678901234567890";
-    const out = await compressLastAssistantMessage(exactly20);
+    const out = trimTailForBrief(exactly20);
     expect(out.text).toBe(exactly20);
-    expect(out.compressed).toBe(false);
-    expect(called).toBe(false);
+    expect(out.trimmed).toBe(false);
   });
 
-  test("ABOVE the threshold the model runs — and the result is MARKED as not verbatim", async () => {
-    process.env.SIGNAL_VERBATIM_MAX_CHARS = "20";
-    const compressed = "Reviewed five branches; all clean and green.";
-    const seen = chatServer(compressed);
-    const out = await compressLastAssistantMessage(raw);
-    expect(out.text).toBe(compressed);
-    expect(out.compressed).toBe(true); // the reader MUST be able to tell
-    // The RAW message is what we hand the model to de-water (user turn), not a pre-chewed one.
-    const userTurn = seen.body.messages.find((m: any) => m.role === "user");
-    expect(userTurn.content).toBe(raw);
+  test("ABOVE the threshold: keeps the LAST paragraphs, cut at a paragraph boundary", () => {
+    // Six paragraphs; the trim keeps the tail end, because a worker's verdict and final ask
+    // live at the BOTTOM of the message — that is what a supervisor triages on.
+    const paras = [para("one", 300), para("two", 300), para("three", 300), para("four", 200), para("five", 200), "So: land it or hold?"];
+    const raw = paras.join("\n\n");
+    const out = trimTailForBrief(raw);
+    expect(out.trimmed).toBe(true);
+    expect(out.text.endsWith("So: land it or hold?")).toBe(true); // the final ask survives
+    expect(out.text).not.toContain("one:"); // the head is gone
+    expect(raw).toContain(out.text); // …and what remains is a LITERAL substring of his words
+    expect(out.text.length).toBeLessThanOrEqual(1200);
   });
 
-  test('"No clear content." about a message that HAS content is refused — raw ships verbatim', async () => {
-    // The exact lie that reached the Arbiter. A tail that says nothing is strictly worse
-    // than the words themselves.
-    allowCompression();
-    chatServer("No clear content.");
-    const out = await compressLastAssistantMessage(raw);
-    expect(out.text).toBe(raw);
-    expect(out.compressed).toBe(false);
+  test("the trim respects the cap and the paragraph limit", () => {
+    const raw = Array.from({ length: 12 }, (_, i) => para(`p${i}`, 250)).join("\n\n");
+    const out = trimTailForBrief(raw);
+    expect(out.text.length).toBeLessThanOrEqual(1200);
+    expect(out.text.split(/\n\s*\n/).length).toBeLessThanOrEqual(4);
+    expect(raw).toContain(out.text);
   });
 
-  test("a 'compression' that did not shorten anything is refused — raw ships verbatim", async () => {
-    allowCompression();
-    chatServer(raw + " and then some more words on top");
-    const out = await compressLastAssistantMessage(raw);
-    expect(out.text).toBe(raw);
-    expect(out.compressed).toBe(false);
+  test("cutChars names exactly what was dropped", () => {
+    const raw = Array.from({ length: 8 }, (_, i) => para(`p${i}`, 250)).join("\n\n");
+    const out = trimTailForBrief(raw);
+    expect(out.cutChars).toBe(raw.trim().length - out.text.length);
+    expect(out.cutChars).toBeGreaterThan(0);
   });
 
-  test("verbatim-final-ask: the final question survives compression word-for-word", async () => {
-    // The model is instructed to keep the ask verbatim; assert the exact question rides through
-    // the card unchanged (the actionable bit must never be paraphrased away).
-    allowCompression();
-    const compressed = "Reviewed five war-room branches; all clean and green.\nWant me to write the registry spec next, or land these merges first?";
-    chatServer(compressed);
-    const out = await compressLastAssistantMessage(raw);
-    expect(out.text).toContain("Want me to write the registry spec next, or land these merges first?");
+  test("a single over-long paragraph has no boundary to cut at — still trimmed, still his words", () => {
+    const raw = "y".repeat(5000);
+    const out = trimTailForBrief(raw);
+    expect(out.trimmed).toBe(true);
+    expect(out.text.length).toBeLessThanOrEqual(1200);
+    expect(raw).toContain(out.text);
+    expect(out.cutChars).toBeGreaterThan(0);
   });
 
-  test("configurable endpoint + model are honored (shared signal-inference config)", async () => {
-    allowCompression();
-    process.env.SIGNAL_INFER_URL = "http://localhost:9999/v1/chat/completions";
-    process.env.SIGNAL_INFER_MODEL = "some/override-model";
-    const seen = chatServer("gist.");
-    await compressLastAssistantMessage(raw);
-    expect(seen.url).toBe("http://localhost:9999/v1/chat/completions");
-    expect(seen.body.model).toBe("some/override-model");
+  test("the 3k-word review that started this ruling no longer floods the brief", () => {
+    // The regression: a ~15k-char tail shipped whole because compression fell back to raw.
+    const review = Array.from({ length: 40 }, (_, i) => para(`section ${i}`, 350)).join("\n\n");
+    expect(review.length).toBeGreaterThan(14000);
+    const out = trimTailForBrief(review);
+    expect(out.text.length).toBeLessThanOrEqual(1200);
+    expect(out.trimmed).toBe(true);
   });
 
-  test("fallback-on-error: a non-2xx response falls back to the RAW message, unmarked", async () => {
-    allowCompression();
-    chatServer("ignored", { status: 500 });
-    const out = await compressLastAssistantMessage(raw);
-    expect(out).toEqual({ text: raw, compressed: false });
+  test("empty input is returned untouched", () => {
+    expect(trimTailForBrief("")).toEqual({ text: "", trimmed: false, cutChars: 0 });
+    expect(trimTailForBrief("   ")).toEqual({ text: "   ", trimmed: false, cutChars: 0 });
   });
 
-  test("fallback-on-unreachable: fetch throwing (endpoint down) falls back to the RAW message", async () => {
-    allowCompression();
-    globalThis.fetch = (async () => {
-      throw new Error("ECONNREFUSED");
-    }) as unknown as typeof fetch;
-    const out = await compressLastAssistantMessage(raw);
-    expect(out).toEqual({ text: raw, compressed: false });
-  });
-
-  test("fallback-on-garbage: an empty/malformed completion falls back to the RAW message", async () => {
-    allowCompression();
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ choices: [{ message: { content: "" } }] }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      })) as unknown as typeof fetch;
-    const out = await compressLastAssistantMessage(raw);
-    expect(out).toEqual({ text: raw, compressed: false });
-  });
-
-  test("fallback-on-timeout: a hung endpoint aborts and falls back to the RAW message", async () => {
-    allowCompression();
-    process.env.SIGNAL_COMPRESS_TIMEOUT_MS = "40";
-    // Honor the abort signal — reject when the timeout fires, exactly like a real aborted fetch.
-    globalThis.fetch = ((_url: any, init: any) =>
-      new Promise((_resolve, reject) => {
-        const signal: AbortSignal | undefined = init?.signal;
-        signal?.addEventListener("abort", () => reject(new Error("The operation was aborted.")));
-      })) as unknown as typeof fetch;
-    const started = Date.now();
-    const out = await compressLastAssistantMessage(raw);
-    // Fell back to raw, and did so promptly (near the timeout, not hanging indefinitely).
-    expect(out).toEqual({ text: raw, compressed: false });
-    expect(Date.now() - started).toBeLessThan(2000);
-  });
-
-  test("disable switch: SIGNAL_COMPRESS_DISABLE=1 ships raw without ever calling the LLM", async () => {
-    allowCompression(); // even with the threshold wide open, the switch wins
-    process.env.SIGNAL_COMPRESS_DISABLE = "1";
+  test("NO network on any path — the feed contains no model output, ever", async () => {
     let called = false;
+    const realFetch = globalThis.fetch;
     globalThis.fetch = (async () => {
       called = true;
       return new Response("{}");
     }) as unknown as typeof fetch;
-    const out = await compressLastAssistantMessage(raw);
-    expect(out).toEqual({ text: raw, compressed: false });
-    expect(called).toBe(false);
-  });
-
-  test("empty input short-circuits to raw (no LLM call for an empty message)", async () => {
-    allowCompression();
-    let called = false;
-    globalThis.fetch = (async () => {
-      called = true;
-      return new Response("{}");
-    }) as unknown as typeof fetch;
-    expect(await compressLastAssistantMessage("")).toEqual({ text: "", compressed: false });
-    expect(await compressLastAssistantMessage("   ")).toEqual({ text: "   ", compressed: false });
-    expect(called).toBe(false);
+    try {
+      trimTailForBrief("PONG");
+      trimTailForBrief(Array.from({ length: 20 }, (_, i) => para(`p${i}`, 300)).join("\n\n"));
+      expect(called).toBe(false);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 });
 
