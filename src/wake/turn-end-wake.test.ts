@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { trimTailForBrief, composeBrief, extractLastAssistantFromProseText, shouldWakeArbiter, type Card } from "./turn-end-wake";
+import { trimTailForBrief, composeBrief, extractLastAssistantFromProseText, isTurnEnd, shouldWakeArbiter, type Card } from "./turn-end-wake";
 
 const card = (name: string, value?: number | string): Card => ({ name, kind: "measured", value });
 
@@ -120,6 +120,7 @@ describe("trimTailForBrief — the feed carries the worker's words, whole or tri
   const savedEnv: Record<string, string | undefined> = {
     SIGNAL_VERBATIM_MAX_CHARS: process.env.SIGNAL_VERBATIM_MAX_CHARS,
     SIGNAL_TAIL_TRIM_MAX_CHARS: process.env.SIGNAL_TAIL_TRIM_MAX_CHARS,
+    SIGNAL_TAIL_MAX_PARAGRAPHS: process.env.SIGNAL_TAIL_MAX_PARAGRAPHS,
   };
   afterEach(() => {
     for (const [k, v] of Object.entries(savedEnv)) {
@@ -189,6 +190,36 @@ describe("trimTailForBrief — the feed carries the worker's words, whole or tri
     const out = trimTailForBrief(review);
     expect(out.text.length).toBeLessThanOrEqual(1200);
     expect(out.trimmed).toBe(true);
+  });
+
+  test("SIGNAL_TAIL_MAX_PARAGRAPHS is honored, read at call time", () => {
+    const raw = Array.from({ length: 10 }, (_, i) => para(`p${i}`, 100)).join("\n\n");
+    process.env.SIGNAL_TAIL_MAX_PARAGRAPHS = "2";
+    expect(trimTailForBrief(raw).text.split(/\n\s*\n/).length).toBe(2);
+    // Changed between calls with no restart — the knob is read per call, like the size knobs.
+    process.env.SIGNAL_TAIL_MAX_PARAGRAPHS = "5";
+    expect(trimTailForBrief(raw).text.split(/\n\s*\n/).length).toBe(5);
+  });
+
+  test("an over-long paragraph prefers a sentence boundary when one is right there", () => {
+    process.env.SIGNAL_TAIL_TRIM_MAX_CHARS = "300";
+    // The slice lands mid-sentence; a sentence end sits just inside the tidy window, so the
+    // cut starts at the next sentence rather than mid-word.
+    const raw = "z".repeat(2000) + " broken off here. Then a clean sentence starts. " + "w".repeat(200);
+    const out = trimTailForBrief(raw);
+    expect(out.trimmed).toBe(true);
+    expect(out.text.startsWith("Then a clean sentence starts.")).toBe(true);
+    expect(raw).toContain(out.text); // still a literal substring of his words
+  });
+
+  test("no boundary within the tidy window: cut flat, still marked and counted", () => {
+    process.env.SIGNAL_TAIL_TRIM_MAX_CHARS = "300";
+    const raw = "q".repeat(3000); // no punctuation, no newlines, nowhere to cut politely
+    const out = trimTailForBrief(raw);
+    expect(out.trimmed).toBe(true);
+    expect(out.text.length).toBeLessThanOrEqual(300);
+    expect(out.cutChars).toBe(3000 - out.text.length);
+    expect(raw).toContain(out.text);
   });
 
   test("empty input is returned untouched", () => {
@@ -290,5 +321,31 @@ describe("turn-end gate (shouldWakeArbiter)", () => {
     const r = shouldWakeArbiter(sess("worker-1", "/Users/x/src/koru"), now + 1000, "arb-id", "supa-arb", seen);
     expect(r.wake).toBe(false);
     expect(r.why).toContain("de-duped");
+  });
+});
+
+describe("isTurnEnd — finished vs wedged (Arbiter ruling: scanner-wedge-vs-finished)", () => {
+  test("a hook-fired stop is ALWAYS a turn-end — the worker asserted it", () => {
+    // Enrichment stays best-effort on this path: a missing tail must never block a wake the
+    // worker itself reported.
+    expect(isTurnEnd(false, true).turnEnd).toBe(true);
+    expect(isTurnEnd(false, false).turnEnd).toBe(true);
+    expect(isTurnEnd(false, false).why).toContain("hook-fired");
+  });
+
+  test("synthesized + terminal assistant message = finished but hook-less → wake", () => {
+    // This is the scanner's whole purpose: pi sessions fire no Stop hook, so a finished
+    // session would otherwise never reach the Arbiter.
+    const r = isTurnEnd(true, true);
+    expect(r.turnEnd).toBe(true);
+    expect(r.why).toContain("finished but hook-less");
+  });
+
+  test("synthesized + NO terminal assistant message = wedged/slow → NEVER a wake", () => {
+    // A healthy long-thinking turn routinely outlasts QUIET_MS. Carding it as a turn-end
+    // would make the brief lie about the fleet; wedges are death-wake's business.
+    const r = isTurnEnd(true, false);
+    expect(r.turnEnd).toBe(false);
+    expect(r.why).toContain("not a turn-end");
   });
 });

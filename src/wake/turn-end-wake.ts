@@ -107,8 +107,14 @@ function trimMaxChars(): number {
   return Number.isFinite(n) && n > 0 ? n : 1200;
 }
 
-/** How many trailing paragraphs a trimmed tail may keep — the conclusion, not the essay. */
-const TRIM_MAX_PARAGRAPHS = 4;
+/** How many trailing paragraphs a trimmed tail may keep — the conclusion, not the essay.
+ *  Env-tunable and read at call time, like the two size knobs above: these three shape the
+ *  same feed and a reader tuning it should not have to discover that one of them is a code
+ *  constant (Arbiter ruling 2026-08-02). */
+function trimMaxParagraphs(): number {
+  const n = Number.parseInt(process.env.SIGNAL_TAIL_MAX_PARAGRAPHS ?? "4", 10);
+  return Number.isFinite(n) && n > 0 ? n : 4;
+}
 
 /**
  * A card tail plus the facts the reader needs about it: are these the worker's exact words in
@@ -141,10 +147,11 @@ export function trimTailForBrief(raw: string): Tail {
   if (body.length <= verbatimMaxChars()) return whole(body === raw ? raw : body);
 
   const cap = trimMaxChars();
+  const maxParagraphs = trimMaxParagraphs();
   const paragraphs = body.split(/\n\s*\n/);
   const kept: string[] = [];
   let total = 0;
-  for (let i = paragraphs.length - 1; i >= 0 && kept.length < TRIM_MAX_PARAGRAPHS; i--) {
+  for (let i = paragraphs.length - 1; i >= 0 && kept.length < maxParagraphs; i--) {
     const p = paragraphs[i]!;
     const cost = total === 0 ? p.length : p.length + 2; // the "\n\n" we'd re-add
     if (total + cost > cap) break;
@@ -156,11 +163,21 @@ export function trimTailForBrief(raw: string): Tail {
   if (kept.length > 0) {
     text = kept.join("\n\n");
   } else {
-    // The final paragraph alone overruns the cap — keep its tail, preferring a line break.
+    // The final paragraph alone overruns the cap, so there is no boundary to honour — cut it
+    // and say so (Arbiter 2026-08-02: cut-and-marked is correct here). We still take the
+    // cheap tidy-ups when they are sitting right there: start at a line break, else at the
+    // first sentence end, but only if one appears in the first stretch of the slice — a
+    // boundary hunted far into the text would throw away content to buy neatness.
     const last = paragraphs[paragraphs.length - 1]!;
     const slice = last.slice(Math.max(0, last.length - cap));
+    const TIDY_WINDOW = 200; // how far in we'll look before giving up and cutting flat
     const nl = slice.indexOf("\n");
-    text = (nl >= 0 && nl < slice.length - 200 ? slice.slice(nl + 1) : slice).trimStart();
+    if (nl >= 0 && nl < TIDY_WINDOW) {
+      text = slice.slice(nl + 1).trimStart();
+    } else {
+      const sentence = slice.slice(0, TIDY_WINDOW).search(/[.!?]["')\]]?\s/);
+      text = (sentence >= 0 ? slice.slice(sentence).replace(/^[^\s]*\s+/, "") : slice).trimStart();
+    }
   }
   const cutChars = body.length - text.length;
   // A "trim" that removed nothing is just the whole message — don't claim a cut we didn't make.
@@ -393,7 +410,37 @@ async function fireTurnEndToBus(cwd: string, label: string, zmxSession: string |
 // ---------------------------------------------------------------------------
 
 type SessionRecord = { sessionId: string; cwd: string; title: string | null; zmxSession?: string; lastActivity?: number; working?: boolean };
-type SessionTransition = { sessionId: string; event: "stop" | "beat" | "dead"; ts: number };
+type SessionTransition = {
+  sessionId: string;
+  event: "stop" | "beat" | "dead";
+  ts: number;
+  /**
+   * TRUE when the journal-quiet scanner invented this stop because no hook ever fired, rather
+   * than a worker actually reporting a turn-end. A synthesized stop is a GUESS and must earn
+   * its wake by proving the turn finished — see the terminal-state check in onTransition.
+   */
+  synthesized?: boolean;
+};
+
+/**
+ * Is this stop a real TURN-END, or a session that merely went quiet?
+ *
+ * THE RULING (Arbiter 2026-08-02, queue: scanner-wedge-vs-finished). A hook-fired stop is the
+ * worker ASSERTING its turn ended — always a turn-end, and enrichment stays best-effort.
+ * A SYNTHESIZED stop is the journal-quiet scanner GUESSING from "was working, went quiet",
+ * which cannot tell a finished hook-less session from one that is thinking slowly or wedged
+ * (healthy long-thinking turns routinely outlast QUIET_MS).
+ *
+ * The tiebreaker is the journal's terminal state: a terminal ASSISTANT message means the
+ * worker had its say and the turn is over. Without one, no stop was ever owed — so no card,
+ * because a wedge dressed as a turn-end lies about the fleet. Wedges belong to death-wake and
+ * the fleet board.
+ */
+export function isTurnEnd(synthesized: boolean, hasTerminalAssistantMessage: boolean): { turnEnd: boolean; why: string } {
+  if (!synthesized) return { turnEnd: true, why: "hook-fired stop — the worker reported its own turn-end" };
+  if (hasTerminalAssistantMessage) return { turnEnd: true, why: "synthesized, terminal assistant message — finished but hook-less" };
+  return { turnEnd: false, why: "synthesized, no terminal assistant message — slow/thinking/wedged, not a turn-end" };
+}
 
 export function shouldWakeArbiter(
   session: SessionRecord | undefined,
@@ -560,12 +607,38 @@ export function startTurnEndWake(): { stop: () => void } {
     }
     // Mark the dedup BEFORE the async prose read — otherwise two rapid stops both slip the
     // gate while the first is still reading. Identity/gating is decided here, synchronously.
+    const prevWoke = lastWokeForSession.get(t.sessionId);
     lastWokeForSession.set(t.sessionId, t.ts);
     const label = session.title ?? basename(session.cwd);
     // Enrich the DUMB Stop signal HERE in the engine: attach the RAW last assistant message
     // so the card can be classified without a separate read. Best-effort — a null (journal
     // not yet written, no journal for this session) just ships the card WITHOUT the tail.
     const tail = await readLastAssistantMessage(session.sessionId);
+
+    // ── FINISHED vs WEDGED (Arbiter ruling 2026-08-02: scanner-wedge-vs-finished) ──────
+    // Only for SYNTHESIZED stops. The scanner fires on "was working, went quiet", which
+    // cannot by itself tell a hook-less session that FINISHED from one that is merely slow,
+    // thinking, or wedged mid-turn — a healthy long-thinking turn routinely outlasts
+    // QUIET_MS. Waking on both makes the card lie about the fleet: a wedge arrives dressed
+    // as a turn-end.
+    //
+    // The tiebreaker is the journal's TERMINAL STATE, which is exactly what the tail read
+    // above already establishes: a terminal ASSISTANT message means the worker had its say
+    // and the turn is over → wake. No terminal assistant entry (the tail is a user turn, a
+    // tool result, or nothing yet) means no stop was ever owed → NOT a turn-end → no card.
+    // Wedges are death-wake's and the fleet board's business, not this organ's.
+    //
+    // A real hook-fired stop is unaffected: the worker ASSERTED the turn ended, so
+    // enrichment stays best-effort and a missing tail never blocks the wake.
+    const verdict = isTurnEnd(t.synthesized === true, tail != null);
+    if (!verdict.turnEnd) {
+      // Release the dedup we just took — this was not a wake, and a genuine stop arriving
+      // moments later must not be swallowed as a duplicate of a decision we didn't make.
+      if (prevWoke === undefined) lastWokeForSession.delete(t.sessionId);
+      else lastWokeForSession.set(t.sessionId, prevWoke);
+      console.log(`[turn-end-wake] possible-wedge: ${t.sessionId} (${label}) — not waking: ${verdict.why}`);
+      return;
+    }
     push({
       name: "session-turn-end",
       kind: "measured",
@@ -775,6 +848,11 @@ export function startTurnEndWake(): { stop: () => void } {
   // the same "was working, went quiet" signal death-wake uses for crashes, but for
   // ordinary turn-ends. A clean transition arriving later dedups naturally (the gate
   // checks lastWokeForSession).
+  //
+  // "Went quiet" is a CANDIDATE, not a verdict: it cannot distinguish a hook-less session
+  // that finished from one still thinking or wedged. Every stop from here is therefore
+  // marked `synthesized`, and onTransition makes it prove the turn actually ended (a
+  // terminal assistant message in the journal) before any card ships.
   const QUIET_MS = Number.parseInt(process.env.CORDIAL_TURN_QUIET_MS ?? "45000", 10);
   const quietScanner = setInterval(() => {
     if (stopped) return;
@@ -782,15 +860,16 @@ export function startTurnEndWake(): { stop: () => void } {
     for (const [sessionId, rec] of sessions) {
       if (!rec.working || !rec.lastActivity) continue; // not mid-turn, or no clock
       if (now - rec.lastActivity < QUIET_MS) continue; // still turning
-      // Was working, went quiet past the threshold, no stop arrived. Synthesize one.
+      // Was working, went quiet past the threshold, no stop arrived. Propose a stop — the
+      // terminal-state check in onTransition decides whether it was a turn-end or a wedge.
       sessions.set(sessionId, { ...rec, working: false });
-      console.log(`[turn-end-wake] journal-quiet: ${sessionId} working→idle ${Math.round((now - rec.lastActivity) / 1000)}s no stop — synthesizing`);
+      console.log(`[turn-end-wake] journal-quiet: ${sessionId} working→idle ${Math.round((now - rec.lastActivity) / 1000)}s no stop — checking terminal state`);
       // A synthesized stop is a stop that was OWED and never arrived — the only honest
       // evidence that the transition channel (not merely the fleet) has gone quiet. The
       // watchdog cycles the socket after STOP_PATH_STRIKES of these; the card itself is
       // already safe, so counting strikes costs no wake.
       synthesizedStrikes++;
-      void onTransition({ sessionId, event: "stop", ts: now });
+      void onTransition({ sessionId, event: "stop", ts: now, synthesized: true });
     }
   }, Math.min(QUIET_MS, 15000));
   console.log(`[turn-end-wake] journal-quiet scanner armed (working→quiet ${QUIET_MS}ms)`);
