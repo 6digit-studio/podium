@@ -538,8 +538,13 @@ export function startTurnEndWake(): { stop: () => void } {
   function connect(): void {
     if (stopped) return;
     ws = new WebSocket(`${PODIUM_URL.replace(/^http/, "ws")}/events`);
-    ws.onopen = () => console.log(`[turn-end-wake] watching Podium ${PODIUM_URL} for turn-ends`);
+    ws.onopen = () => {
+      lastActivity = Date.now();
+      console.log(`[turn-end-wake] watching Podium ${PODIUM_URL} for turn-ends`);
+    };
     ws.onmessage = (event) => {
+      // ANY frame proves the socket is alive — heartbeat and sessions/transitions alike.
+      lastActivity = Date.now();
       let msg: {
         kind?: string;
         sessions?: Array<{ sessionId: string; cwd: string; title: string | null; zmxSession?: string }>;
@@ -564,6 +569,7 @@ export function startTurnEndWake(): { stop: () => void } {
       }
     };
     ws.onclose = () => {
+      lastActivity = 0;
       if (!stopped) reconnectTimer = setTimeout(connect, RECONNECT_MS);
     };
     ws.onerror = () => {
@@ -575,6 +581,29 @@ export function startTurnEndWake(): { stop: () => void } {
     };
   }
 
+  // ── THE HALF-OPEN WATCHDOG (Lars 2026-08-01 — the transport died silently again) ──
+  // The wake's WS to Podium wedged at 13:21: the peer was gone but the TCP socket
+  // stayed half-open, so `onclose` never fired and the 3s reconnect never ran — the
+  // wake sat silent for 45 minutes while sessions stopped, delivering nothing and
+  // logging nothing. onclose only fires on a CLEAN close; a half-dead socket looks
+  // alive forever. The fix: track lastActivity (any frame proves life) and force a
+  // reconnect when the socket has been silent past a threshold. This is the same
+  // failure class as the wake lane itself — a silent socket reads as a calm fleet.
+  let lastActivity = 0;
+  const WATCHDOG_MS = Number.parseInt(process.env.CORDIAL_TURN_WAKE_WATCHDOG_MS ?? "15000", 10);
+  const watchdog = setInterval(() => {
+    if (stopped) return;
+    if (lastActivity !== 0 && Date.now() - lastActivity > WATCHDOG_MS) {
+      console.error(`[turn-end-wake] Podium WS silent ${WATCHDOG_MS}ms — half-open socket; forcing reconnect`);
+      lastActivity = 0;
+      try {
+        ws?.close();
+      } catch {
+        /* already gone */
+      }
+    }
+  }, WATCHDOG_MS);
+
   connect();
   const timer = setInterval(() => void flush(), Math.max(SINK_CLOCK_MS, CLAMP_MIN_SUBMIT_INTERVAL_MS));
   console.log(
@@ -585,6 +614,7 @@ export function startTurnEndWake(): { stop: () => void } {
     stop: () => {
       stopped = true;
       clearInterval(timer);
+      clearInterval(watchdog);
       if (reconnectTimer != null) clearTimeout(reconnectTimer);
       try {
         ws?.close();
