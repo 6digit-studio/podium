@@ -337,7 +337,7 @@ async function fireTurnEndToBus(cwd: string, label: string, zmxSession: string |
 // v1 (loop-guard + backplane + dedup), the tunable smart part over the dumb Stop hook.
 // ---------------------------------------------------------------------------
 
-type SessionRecord = { sessionId: string; cwd: string; title: string | null; zmxSession?: string };
+type SessionRecord = { sessionId: string; cwd: string; title: string | null; zmxSession?: string; lastActivity?: number; working?: boolean };
 type SessionTransition = { sessionId: string; event: "stop" | "beat" | "dead"; ts: number };
 
 export function shouldWakeArbiter(
@@ -539,12 +539,14 @@ export function startTurnEndWake(): { stop: () => void } {
     if (stopped) return;
     ws = new WebSocket(`${PODIUM_URL.replace(/^http/, "ws")}/events`);
     ws.onopen = () => {
-      lastActivity = Date.now();
+      lastStopAt = Date.now();
       console.log(`[turn-end-wake] watching Podium ${PODIUM_URL} for turn-ends`);
     };
     ws.onmessage = (event) => {
-      // ANY frame proves the socket is alive — heartbeat and sessions/transitions alike.
-      lastActivity = Date.now();
+      // NOTE: do NOT use any frame as a liveness signal here. Podium floods
+      // sessions+tool frames every second, so a socket can be "receiving" the flood
+      // while stop transitions are silently dropped — that reads as alive forever.
+      // Only a STOP transition proves the turn-end path is working.
       let msg: {
         kind?: string;
         sessions?: Array<{ sessionId: string; cwd: string; title: string | null; zmxSession?: string }>;
@@ -557,19 +559,22 @@ export function startTurnEndWake(): { stop: () => void } {
       }
       if (msg.kind === "sessions" && Array.isArray(msg.sessions)) {
         // Snapshot (on connect) + deltas — keep the map fresh so the gate has context and
-        // each card can carry the session's normalized zmx lane.
+        // each card can carry the session's normalized zmx lane. Keep the full record so
+        // the journal-quiet scanner can see lastActivity + working (pi sessions whose
+        // turn-ends never fire a Stop hook are detected HERE, not via transitions).
         for (const s of msg.sessions)
-          sessions.set(s.sessionId, { sessionId: s.sessionId, cwd: s.cwd, title: s.title ?? null, zmxSession: s.zmxSession });
+          sessions.set(s.sessionId, { sessionId: s.sessionId, cwd: s.cwd, title: s.title ?? null, zmxSession: s.zmxSession, lastActivity: s.lastActivity, working: s.working });
         return;
       }
       if (msg.kind === "transition" && msg.transition?.sessionId && msg.transition.event === "stop") {
+        lastStopAt = Date.now();
         // Fire-and-forget: the enrichment (prose read) is async; the push lands when it
         // returns. The spool + buffer tolerate the loose ordering under rapid transitions.
         void onTransition({ sessionId: String(msg.transition.sessionId), event: "stop", ts: typeof msg.transition.ts === "number" ? msg.transition.ts : Date.now() });
       }
     };
     ws.onclose = () => {
-      lastActivity = 0;
+      lastStopAt = 0;
       if (!stopped) reconnectTimer = setTimeout(connect, RECONNECT_MS);
     };
     ws.onerror = () => {
@@ -581,21 +586,24 @@ export function startTurnEndWake(): { stop: () => void } {
     };
   }
 
-  // ── THE HALF-OPEN WATCHDOG (Lars 2026-08-01 — the transport died silently again) ──
-  // The wake's WS to Podium wedged at 13:21: the peer was gone but the TCP socket
-  // stayed half-open, so `onclose` never fired and the 3s reconnect never ran — the
-  // wake sat silent for 45 minutes while sessions stopped, delivering nothing and
-  // logging nothing. onclose only fires on a CLEAN close; a half-dead socket looks
-  // alive forever. The fix: track lastActivity (any frame proves life) and force a
-  // reconnect when the socket has been silent past a threshold. This is the same
-  // failure class as the wake lane itself — a silent socket reads as a calm fleet.
-  let lastActivity = 0;
+  // ── THE STOP-PATH WATCHDOG (Lars 2026-08-01 — the transport died silently, again) ──
+  // The wake's WS to Podium wedged at 13:21 and delivered nothing for 45+ minutes
+  // while sessions stopped. onclose-based reconnect only fires on a CLEAN close; a
+  // half-dead socket never fires it. My first watchdog tracked ANY frame — but Podium
+  // floods sessions/tool every second, so a socket receiving the flood while DROPPING
+  // stop transitions read as alive forever. That is exactly what happened to the
+  // 14:10 process: 55 minutes, zero watchdog fires, zero deliveries.
+  //
+  // The correct signal is the STOP TRANSITION itself: if no stop has arrived within
+  // the window while sessions are actively turning (the sessions map keeps changing),
+  // the turn-end path is dead even if the socket "looks" alive. Force a reconnect.
+  let lastStopAt = 0;
   const WATCHDOG_MS = Number.parseInt(process.env.CORDIAL_TURN_WAKE_WATCHDOG_MS ?? "15000", 10);
   const watchdog = setInterval(() => {
     if (stopped) return;
-    if (lastActivity !== 0 && Date.now() - lastActivity > WATCHDOG_MS) {
-      console.error(`[turn-end-wake] Podium WS silent ${WATCHDOG_MS}ms — half-open socket; forcing reconnect`);
-      lastActivity = 0;
+    if (lastStopAt !== 0 && Date.now() - lastStopAt > WATCHDOG_MS) {
+      console.error(`[turn-end-wake] no stop transition for ${WATCHDOG_MS}ms — turn-end path may be dead; forcing reconnect`);
+      lastStopAt = 0;
       try {
         ws?.close();
       } catch {
@@ -603,6 +611,35 @@ export function startTurnEndWake(): { stop: () => void } {
       }
     }
   }, WATCHDOG_MS);
+  console.log(`[turn-end-wake] stop-path watchdog armed (no-stop threshold ${WATCHDOG_MS}ms)`);
+
+  // ── THE JOURNAL-QUIET SCANNER (Lars 2026-08-01 — pi sessions never fire Stop hooks) ──
+  // The wake delivers a card only when Podium emits a stop transition, and Podium emits
+  // those only when something POSTs /transitions. Claude Code sessions fire the Stop
+  // hook; PI sessions have NO hook — so a pi session's turn-end simply never arrives as
+  // a transition, and the wake stays silent even though the session finished and journaled.
+  // That is the "sessions around us stop without reporting" Lars saw (comical, koru-pi).
+  //
+  // This scanner reads the sessions map (fed by the WS snapshot, which carries
+  // lastActivity + working): when a session WAS working and its lastActivity goes quiet
+  // past the threshold, we synthesize a stop for it — the hook-less fallback, keyed on
+  // the same "was working, went quiet" signal death-wake uses for crashes, but for
+  // ordinary turn-ends. A clean transition arriving later dedups naturally (the gate
+  // checks lastWokeForSession).
+  const QUIET_MS = Number.parseInt(process.env.CORDIAL_TURN_QUIET_MS ?? "45000", 10);
+  const quietScanner = setInterval(() => {
+    if (stopped) return;
+    const now = Date.now();
+    for (const [sessionId, rec] of sessions) {
+      if (!rec.working || !rec.lastActivity) continue; // not mid-turn, or no clock
+      if (now - rec.lastActivity < QUIET_MS) continue; // still turning
+      // Was working, went quiet past the threshold, no stop arrived. Synthesize one.
+      sessions.set(sessionId, { ...rec, working: false });
+      console.log(`[turn-end-wake] journal-quiet: ${sessionId} working→idle ${Math.round((now - rec.lastActivity) / 1000)}s no stop — synthesizing`);
+      void onTransition({ sessionId, event: "stop", ts: now });
+    }
+  }, Math.min(QUIET_MS, 15000));
+  console.log(`[turn-end-wake] journal-quiet scanner armed (working→quiet ${QUIET_MS}ms)`);
 
   connect();
   const timer = setInterval(() => void flush(), Math.max(SINK_CLOCK_MS, CLAMP_MIN_SUBMIT_INTERVAL_MS));
@@ -615,6 +652,7 @@ export function startTurnEndWake(): { stop: () => void } {
       stopped = true;
       clearInterval(timer);
       clearInterval(watchdog);
+      clearInterval(quietScanner);
       if (reconnectTimer != null) clearTimeout(reconnectTimer);
       try {
         ws?.close();
