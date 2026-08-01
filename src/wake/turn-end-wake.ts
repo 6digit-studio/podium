@@ -232,6 +232,17 @@ export type Card = {
   lastMessageTrimmed?: boolean;
   /** Characters removed by the trim; rendered on the card so the cut is named, never implied. */
   lastMessageCutChars?: number;
+  /**
+   * WHICH PATH produced this card. "hook" = the worker reported its own turn-end. "journal-quiet"
+   * = nothing reported and the scanner INFERRED the turn-end from the journal going quiet with a
+   * terminal assistant message — a checked guess, not the worker's word.
+   *
+   * Added 2026-08-02 because the Arbiter had to ask which path caught a live opencode card, and
+   * answering took log archaeology plus a read of the source. A card that cannot say where it
+   * came from makes its own provenance unfalsifiable, which is the whole failure family this
+   * organ keeps hitting. Absent on older spooled cards.
+   */
+  origin?: "hook" | "journal-quiet";
 };
 
 /**
@@ -251,8 +262,12 @@ function describeCard(c: Card): string {
   const val = c.value !== undefined && c.value !== null && c.value !== "" ? ` = ${c.value}${c.unit ? " " + c.unit : ""}` : "";
   const tk = c.ticket !== undefined && c.ticket !== null ? ` ticket #${c.ticket}` : "";
   const src = c.source ? ` · via ${c.source}` : "";
+  // A synthesized card is an INFERENCE that passed the terminal-state check, not a report from
+  // the worker. Say so on the face of the card: the Arbiter weighs the two differently, and a
+  // guess that reads like a report is the misquote problem one level up.
+  const origin = c.origin === "journal-quiet" ? " · inferred (journal-quiet, no hook)" : "";
   const note = c.note ? ` — ${c.note}` : "";
-  const header = `⚡ ${c.name}${val} (${c.kind}${tk})${src}${note}${identityTail(c)}`;
+  const header = `⚡ ${c.name}${val} (${c.kind}${tk})${src}${origin}${note}${identityTail(c)}`;
   // The last assistant message rides BELOW the card header — the peek that lets the Arbiter
   // classify done/blocked/asked-a-question without a separate read. Omitted entirely when
   // unavailable (journal not yet written).
@@ -715,6 +730,7 @@ export function startTurnEndWake(): { stop: () => void } {
       lastMessage: tail?.text,
       lastMessageTrimmed: tail?.trimmed,
       lastMessageCutChars: tail?.cutChars,
+      origin: t.synthesized === true ? "journal-quiet" : "hook",
     });
     // Same gated turn-end → the War Room active-session tracker (Cordial signals bus).
     // Fire-and-forget, best-effort: never gates or delays the Arbiter sink push above.

@@ -380,3 +380,23 @@ describe("isQuietCandidate — the scanner's trigger, after it was found to be u
     expect(isQuietCandidate(undefined, now - 60_000, now, QUIET)).toBe(false);
   });
 });
+
+describe("card origin — a card says which path produced it", () => {
+  test("a hook-fired card carries no inference marker", () => {
+    const brief = composeBrief(
+      [{ name: "session-turn-end", kind: "measured", value: "koru", source: "turn-end-monitor", harnessSessionId: "abc", origin: "hook" }],
+      0,
+    );
+    expect(brief).not.toContain("inferred");
+  });
+
+  test("a synthesized card says INFERRED on its face, not just in a log", () => {
+    // The Arbiter had to ask which path caught a live opencode card; answering took log
+    // archaeology plus a source read. The card now answers for itself.
+    const brief = composeBrief(
+      [{ name: "session-turn-end", kind: "measured", value: "opencode-thing", source: "turn-end-monitor", harnessSessionId: "ses_x", origin: "journal-quiet" }],
+      0,
+    );
+    expect(brief).toContain("· inferred (journal-quiet, no hook)");
+  });
+});
