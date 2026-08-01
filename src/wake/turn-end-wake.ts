@@ -545,87 +545,175 @@ export function startTurnEndWake(): { stop: () => void } {
   }
 
   // --- the Podium connection (parallels death-wake: raw WS to standalone :7878) ---
+  // `ws` is the ACTIVE socket. `pending` is a replacement opened MAKE-BEFORE-BREAK during a
+  // forced cycle: the old socket keeps draining transitions until the new one is live, so a
+  // reconnect can never open a window in which Podium broadcasts a stop to nobody. Both
+  // sockets run the same message handler while they overlap — a duplicate stop is harmless
+  // (the gate de-dups per session), a DROPPED stop is not.
   let ws: WebSocket | null = null;
+  let pendingSocket: WebSocket | null = null;
   let stopped = false;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function connect(): void {
-    if (stopped) return;
-    ws = new WebSocket(`${PODIUM_URL.replace(/^http/, "ws")}/events`);
-    ws.onopen = () => {
-      lastStopAt = Date.now();
-      console.log(`[turn-end-wake] watching Podium ${PODIUM_URL} for turn-ends`);
+  /** Silence a socket completely before discarding it, so its onclose can't schedule a rival reconnect. */
+  function retire(sock: WebSocket | null): void {
+    if (sock == null) return;
+    sock.onopen = null;
+    sock.onmessage = null;
+    sock.onclose = null;
+    sock.onerror = null;
+    try {
+      sock.close();
+    } catch {
+      /* already gone */
+    }
+  }
+
+  /**
+   * The ONE frame handler, shared by the active socket and by a make-before-break replacement
+   * while the two overlap. Deliberately socket-agnostic: which socket carried a stop is
+   * irrelevant, and a stop seen twice during an overlap is de-duped by the gate.
+   */
+  function handleFrame(event: MessageEvent | Event): void {
+    // TRANSPORT liveness (frames) and STOP-PATH liveness (transitions) are DIFFERENT signals,
+    // and the watchdog below tracks them separately. Podium floods sessions+tool frames every
+    // ~5s, so frames prove only that the socket is draining — they do NOT prove the transition
+    // channel survived (the 2026-07 failure: 55 minutes of frames, zero stops). But their
+    // ABSENCE does prove the socket is dead, which is the one thing the old stop-only watchdog
+    // could not tell apart from a merely quiet fleet.
+    lastFrameAt = Date.now();
+    let msg: {
+      kind?: string;
+      sessions?: Array<{ sessionId: string; cwd: string; title: string | null; zmxSession?: string; lastActivity?: number; working?: boolean }>;
+      transition?: { event?: string; sessionId?: string; ts?: number };
     };
-    ws.onmessage = (event) => {
-      // NOTE: do NOT use any frame as a liveness signal here. Podium floods
-      // sessions+tool frames every second, so a socket can be "receiving" the flood
-      // while stop transitions are silently dropped — that reads as alive forever.
-      // Only a STOP transition proves the turn-end path is working.
-      let msg: {
-        kind?: string;
-        sessions?: Array<{ sessionId: string; cwd: string; title: string | null; zmxSession?: string }>;
-        transition?: { event?: string; sessionId?: string; ts?: number };
-      };
+    try {
+      msg = JSON.parse(String((event as MessageEvent).data));
+    } catch {
+      return;
+    }
+    if (msg.kind === "sessions" && Array.isArray(msg.sessions)) {
+      // Snapshot (on connect) + deltas — keep the map fresh so the gate has context and
+      // each card can carry the session's normalized zmx lane. Keep the full record so
+      // the journal-quiet scanner can see lastActivity + working (pi sessions whose
+      // turn-ends never fire a Stop hook are detected HERE, not via transitions).
+      for (const s of msg.sessions)
+        sessions.set(s.sessionId, { sessionId: s.sessionId, cwd: s.cwd, title: s.title ?? null, zmxSession: s.zmxSession, lastActivity: s.lastActivity, working: s.working });
+      return;
+    }
+    if (msg.kind === "transition" && msg.transition?.sessionId && msg.transition.event === "stop") {
+      // A real stop proves the transition channel is intact — clear the strikes the quiet
+      // scanner has been accumulating against it.
+      synthesizedStrikes = 0;
+      // Fire-and-forget: the enrichment (prose read) is async; the push lands when it
+      // returns. The spool + buffer tolerate the loose ordering under rapid transitions.
+      void onTransition({ sessionId: String(msg.transition.sessionId), event: "stop", ts: typeof msg.transition.ts === "number" ? msg.transition.ts : Date.now() });
+    }
+  }
+
+  /** Wire a freshly-created socket's close/error handling; shared by both open paths. */
+  function wireLifecycle(sock: WebSocket): void {
+    sock.onclose = () => {
+      if (pendingSocket === sock) pendingSocket = null;
+      if (ws !== sock) return; // a retired/overlapping socket closing is expected, not an outage
+      ws = null;
+      lastFrameAt = 0;
+      if (stopped || reconnectTimer != null) return;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+      }, RECONNECT_MS);
+    };
+    sock.onerror = () => {
       try {
-        msg = JSON.parse(String((event as MessageEvent).data));
-      } catch {
-        return;
-      }
-      if (msg.kind === "sessions" && Array.isArray(msg.sessions)) {
-        // Snapshot (on connect) + deltas — keep the map fresh so the gate has context and
-        // each card can carry the session's normalized zmx lane. Keep the full record so
-        // the journal-quiet scanner can see lastActivity + working (pi sessions whose
-        // turn-ends never fire a Stop hook are detected HERE, not via transitions).
-        for (const s of msg.sessions)
-          sessions.set(s.sessionId, { sessionId: s.sessionId, cwd: s.cwd, title: s.title ?? null, zmxSession: s.zmxSession, lastActivity: s.lastActivity, working: s.working });
-        return;
-      }
-      if (msg.kind === "transition" && msg.transition?.sessionId && msg.transition.event === "stop") {
-        lastStopAt = Date.now();
-        // Fire-and-forget: the enrichment (prose read) is async; the push lands when it
-        // returns. The spool + buffer tolerate the loose ordering under rapid transitions.
-        void onTransition({ sessionId: String(msg.transition.sessionId), event: "stop", ts: typeof msg.transition.ts === "number" ? msg.transition.ts : Date.now() });
-      }
-    };
-    ws.onclose = () => {
-      lastStopAt = 0;
-      if (!stopped) reconnectTimer = setTimeout(connect, RECONNECT_MS);
-    };
-    ws.onerror = () => {
-      try {
-        ws?.close();
+        sock.close();
       } catch {
         /* already closing */
       }
     };
   }
 
-  // ── THE STOP-PATH WATCHDOG (Lars 2026-08-01 — the transport died silently, again) ──
-  // The wake's WS to Podium wedged at 13:21 and delivered nothing for 45+ minutes
-  // while sessions stopped. onclose-based reconnect only fires on a CLEAN close; a
-  // half-dead socket never fires it. My first watchdog tracked ANY frame — but Podium
-  // floods sessions/tool every second, so a socket receiving the flood while DROPPING
-  // stop transitions read as alive forever. That is exactly what happened to the
-  // 14:10 process: 55 minutes, zero watchdog fires, zero deliveries.
+  function connect(): void {
+    if (stopped) return;
+    const sock = new WebSocket(`${PODIUM_URL.replace(/^http/, "ws")}/events`);
+    ws = sock;
+    sock.onopen = () => {
+      lastFrameAt = Date.now();
+      console.log(`[turn-end-wake] watching Podium ${PODIUM_URL} for turn-ends`);
+    };
+    sock.onmessage = handleFrame;
+    wireLifecycle(sock);
+  }
+
+  /**
+   * Cycle the Podium socket WITHOUT a deaf window. The old watchdog closed the socket and
+   * reconnected 3s later; Podium's /events is a live fan-out with no replay, so every stop
+   * broadcast inside that gap was lost forever. Measured on 2026-08-01: 11 of 25 stops POSTed
+   * across one forced reconnect never reached this process. So: open the replacement FIRST,
+   * keep the old socket draining transitions until the new one is live, and only then retire it.
+   */
+  function forceReconnect(reason: string): void {
+    if (stopped || pendingSocket != null) return;
+    console.error(`[turn-end-wake] ${reason} — cycling the Podium socket (make-before-break)`);
+    const old = ws;
+    const sock = new WebSocket(`${PODIUM_URL.replace(/^http/, "ws")}/events`);
+    pendingSocket = sock;
+    sock.onopen = () => {
+      lastFrameAt = Date.now();
+      pendingSocket = null;
+      // The replacement is live — NOW the old socket can go, with its handlers silenced so
+      // its close doesn't schedule a rival reconnect.
+      if (old !== sock) retire(old);
+      ws = sock;
+      console.log(`[turn-end-wake] watching Podium ${PODIUM_URL} for turn-ends (cycled)`);
+    };
+    // Until promotion BOTH sockets feed the same handler: a duplicate stop is de-duped by the
+    // gate, a missed one is gone for good.
+    sock.onmessage = handleFrame;
+    wireLifecycle(sock);
+  }
+
+  // ── THE WATCHDOG, THIRD ATTEMPT (Lars 2026-08-01) ──
+  // History, because both earlier versions were wrong in opposite directions:
+  //   v1 tracked ANY frame. Podium floods sessions/tool frames every ~5s, so a socket that
+  //      was draining the flood while DROPPING transitions read as alive forever — the
+  //      14:10 process: 55 minutes, zero fires, zero deliveries.
+  //   v2 tracked the STOP TRANSITION and forced a reconnect after 15s without one. But "no
+  //      stop in 15s" is the NORMAL state of a quiet fleet, so it fired constantly (112 fires
+  //      in one log), and each fire closed the socket and reconnected 3s later. Podium's
+  //      /events is a live fan-out with NO replay, so every stop broadcast inside that gap
+  //      was lost. Measured: 11 of 25 stops POSTed across one forced reconnect never arrived.
+  //      The watchdog meant to protect the turn-end path had become its main source of loss.
   //
-  // The correct signal is the STOP TRANSITION itself: if no stop has arrived within
-  // the window while sessions are actively turning (the sessions map keeps changing),
-  // the turn-end path is dead even if the socket "looks" alive. Force a reconnect.
-  let lastStopAt = 0;
-  const WATCHDOG_MS = Number.parseInt(process.env.CORDIAL_TURN_WAKE_WATCHDOG_MS ?? "15000", 10);
+  // v3 splits the two signals that v1 and v2 each collapsed into one:
+  //   TRANSPORT death — no frames at all for FRAME_SILENCE_MS. Podium ticks sessions every
+  //      ~5s, so silence really is death, and unlike v2 a quiet FLEET is not a quiet SOCKET.
+  //   STOP-PATH death — frames flowing but transitions gone. The evidence is not "no stop
+  //      arrived", it is "a stop was OWED and never arrived": the journal-quiet scanner below
+  //      already detects exactly that and synthesizes one. Repeated synthesis while the
+  //      transport is healthy means the transition channel specifically is dead, so we cycle
+  //      after STOP_PATH_STRIKES of them — and no wake is lost while we wait, because each
+  //      synthesized stop already produced its card.
+  // Both cycle via forceReconnect (make-before-break), so a fire can no longer cost a stop.
+  let lastFrameAt = 0;
+  let synthesizedStrikes = 0;
+  const FRAME_SILENCE_MS = Number.parseInt(process.env.CORDIAL_TURN_WAKE_FRAME_SILENCE_MS ?? "30000", 10);
+  const STOP_PATH_STRIKES = Number.parseInt(process.env.CORDIAL_TURN_WAKE_STOP_STRIKES ?? "3", 10);
   const watchdog = setInterval(() => {
     if (stopped) return;
-    if (lastStopAt !== 0 && Date.now() - lastStopAt > WATCHDOG_MS) {
-      console.error(`[turn-end-wake] no stop transition for ${WATCHDOG_MS}ms — turn-end path may be dead; forcing reconnect`);
-      lastStopAt = 0;
-      try {
-        ws?.close();
-      } catch {
-        /* already gone */
-      }
+    if (lastFrameAt !== 0 && Date.now() - lastFrameAt > FRAME_SILENCE_MS) {
+      lastFrameAt = 0;
+      forceReconnect(`no Podium frame for ${FRAME_SILENCE_MS}ms — transport is dead`);
+      return;
     }
-  }, WATCHDOG_MS);
-  console.log(`[turn-end-wake] stop-path watchdog armed (no-stop threshold ${WATCHDOG_MS}ms)`);
+    if (synthesizedStrikes >= STOP_PATH_STRIKES) {
+      synthesizedStrikes = 0;
+      forceReconnect(`${STOP_PATH_STRIKES} turn-ends synthesized with no stop transition — the transition channel looks dead`);
+    }
+  }, 5000);
+  console.log(
+    `[turn-end-wake] watchdog armed (transport: no frame for ${FRAME_SILENCE_MS}ms; stop-path: ${STOP_PATH_STRIKES} synthesized turn-ends; both cycle make-before-break)`,
+  );
 
   // ── THE JOURNAL-QUIET SCANNER (Lars 2026-08-01 — pi sessions never fire Stop hooks) ──
   // The wake delivers a card only when Podium emits a stop transition, and Podium emits
@@ -650,6 +738,11 @@ export function startTurnEndWake(): { stop: () => void } {
       // Was working, went quiet past the threshold, no stop arrived. Synthesize one.
       sessions.set(sessionId, { ...rec, working: false });
       console.log(`[turn-end-wake] journal-quiet: ${sessionId} working→idle ${Math.round((now - rec.lastActivity) / 1000)}s no stop — synthesizing`);
+      // A synthesized stop is a stop that was OWED and never arrived — the only honest
+      // evidence that the transition channel (not merely the fleet) has gone quiet. The
+      // watchdog cycles the socket after STOP_PATH_STRIKES of these; the card itself is
+      // already safe, so counting strikes costs no wake.
+      synthesizedStrikes++;
       void onTransition({ sessionId, event: "stop", ts: now });
     }
   }, Math.min(QUIET_MS, 15000));
@@ -668,11 +761,9 @@ export function startTurnEndWake(): { stop: () => void } {
       clearInterval(watchdog);
       clearInterval(quietScanner);
       if (reconnectTimer != null) clearTimeout(reconnectTimer);
-      try {
-        ws?.close();
-      } catch {
-        /* already closed */
-      }
+      // Both the active socket and any half-open make-before-break replacement.
+      retire(ws);
+      retire(pendingSocket);
     },
   };
 }
