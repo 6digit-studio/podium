@@ -31,6 +31,12 @@ import { basename, join } from "node:path";
 import { spawn } from "bun";
 import { readArbiterMarker } from "./arbiter-marker";
 import { discoverZmxDir } from "./zmx-discover";
+// The transport-agnostic delivery seam — the same import turn-end-wake uses. The
+// lars-direct organ was zmx-only: it read marker.zmxSession (null under herdr) and
+// held every card with "no arbiter marked". persona-send resolves the seat's ACTIVE
+// transport (herdr pane, zmx lane, or ACP) from the registry + marker, so a herdr
+// seat delivers exactly like the turn-end organ does. Same absolute-path import.
+import { personaSend, resolvePersona } from "/Users/larsde/src/6digit-cordial/src/bun/persona-send";
 
 // Same launchd blindness guard as turn-end-wake (idempotent when it already ran).
 if (!process.env.ZMX_DIR) {
@@ -239,16 +245,27 @@ export function startLarsDirectWake(): { stop: () => void } {
 
   async function flush(): Promise<void> {
     if (submitting || pending.length === 0) return;
-    const marker = readArbiterMarker(); // re-read live: re-marking takes effect with no restart
-    const session = marker?.zmxSession ?? null;
-    if (!session) return hold("no arbiter marked");
-    let alive: boolean;
-    try {
-      alive = await zmxSessionAlive(session);
-    } catch (err) {
-      return hold(`zmx list failed (${err instanceof Error ? err.message : String(err)})`);
+    // Resolve the arbiter persona live — the same seam turn-end-wake uses. The old
+    // zmx-only read (marker.zmxSession → null under herdr) held every card with
+    // "no arbiter marked"; persona-send resolves the ACTIVE transport.
+    const r = resolvePersona("arbiter");
+    if (r.transport === "zmx") {
+      if (!r.zmxSession) return hold("no arbiter marked");
+      let alive: boolean;
+      try {
+        alive = await zmxSessionAlive(r.zmxSession);
+      } catch (err) {
+        return hold(`zmx list failed (${err instanceof Error ? err.message : String(err)})`);
+      }
+      if (!alive) return hold(`arbiter ${r.zmxSession} not alive in zmx list`);
+    } else if (r.transport === "herdr") {
+      // herdr: hold when the marked pane is gone; deliverability is persona-send's job.
+      if (!r.herdrPane) return hold("no herdr pane marked");
+    } else {
+      if (!r.acp) return hold("no ACP arbiter coords");
+      if (!r.harnessSessionId)
+        return hold("ACP arbiter has no harnessSessionId (satellite not stamping) — holding to avoid a wake loop");
     }
-    if (!alive) return hold(`arbiter ${session} not alive in zmx list`);
     if (Date.now() - lastSubmitAt < CLAMP_MIN_SUBMIT_INTERVAL_MS) return;
     lastHoldReason = null;
 
@@ -259,15 +276,14 @@ export function startLarsDirectWake(): { stop: () => void } {
     submitting = true;
     lastSubmitAt = Date.now();
     try {
-      const proc = spawn([ZMX_SUBMIT, session, brief], { stdout: "pipe", stderr: "pipe" });
-      if ((await proc.exited) !== 0) {
-        const err = (await new Response(proc.stderr).text()).trim();
+      const sent = await personaSend("arbiter", brief);
+      if (!sent.ok) {
         pending.unshift(...batch);
         droppedUnderFlood += dropped;
-        console.error(`[lars-direct-wake] zmx-submit to ${session} failed (exit ${proc.exitCode}): ${err}`);
+        console.error(`[lars-direct-wake] persona-send to arbiter via ${sent.transport} failed: ${sent.error}`);
         return;
       }
-      console.log(`[lars-direct-wake] delivered ${batch.length} card(s) to ${session}${dropped ? ` (+${dropped} dropped under flood)` : ""}`);
+      console.log(`[lars-direct-wake] delivered ${batch.length} card(s) to arbiter via ${sent.transport}${dropped ? ` (+${dropped} dropped under flood)` : ""}`);
     } catch (err) {
       pending.unshift(...batch);
       droppedUnderFlood += dropped;
