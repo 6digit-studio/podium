@@ -19,7 +19,7 @@
 // cordial module. It parallels death-wake's Podium connection (a raw WS to the standalone
 // :7878), and reads the same durable marker + spools to the same ~/.6digit-cordial paths.
 
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { spawn } from "bun";
@@ -59,6 +59,19 @@ const SIGNALS_URL = process.env.CORDIAL_SIGNALS_URL ?? "http://127.0.0.1:6285";
 const SIGNALS_FIRE_TIMEOUT_MS = Number.parseInt(process.env.CORDIAL_SIGNALS_FIRE_TIMEOUT_MS ?? "2500", 10);
 const STORE_DIR = join(homedir(), ".6digit-cordial");
 const SPOOL_PATH = join(STORE_DIR, "agent-spool.jsonl");
+// Which harnesses have been seen reporting their own turn-ends (see reportingHarnesses).
+const REPORTING_HARNESSES_PATH = join(STORE_DIR, "wake-reporting-harnesses.json");
+
+/** The remembered set, or an empty one on a first run / unreadable file. Never throws. */
+function loadReportingHarnesses(): Set<string> {
+  try {
+    const raw = JSON.parse(readFileSync(REPORTING_HARNESSES_PATH, "utf8"));
+    if (Array.isArray(raw)) return new Set(raw.filter((h): h is string => typeof h === "string"));
+  } catch {
+    /* first run, or unreadable — re-learn from observation */
+  }
+  return new Set();
+}
 // Backplane coordination repos (Victoria) never wake the Arbiter (same lens the wall applies).
 const VICTORIA_REPO = process.env.CORDIAL_VICTORIA_REPO ?? join(homedir(), "src", "6digit-victoria");
 const RECONNECT_MS = 3000;
@@ -517,7 +530,23 @@ export function startTurnEndWake(): { stop: () => void } {
   // Harnesses observed POSTing at least one real stop. The journal-quiet scanner stands down
   // for these — see the scanner's header for why guessing at a harness that reports is
   // strictly worse than staying quiet.
-  const reportingHarnesses = new Set<string>();
+  //
+  // DURABLE, because the knowledge is slower to earn than the process is to restart: a fresh
+  // process knows nothing, and until a harness's first stop arrives the scanner would guess at
+  // it again. Measured — a restart at 01:14 produced exactly one false turn-end for a
+  // claude-code session at 01:15, before claude-code's first stop taught the set. Learning
+  // that survives the restart closes that window; the file is a cache of observations, still
+  // never a hardcoded list.
+  const reportingHarnesses = loadReportingHarnesses();
+  function rememberReportingHarness(harness: string): void {
+    reportingHarnesses.add(harness);
+    try {
+      mkdirSync(STORE_DIR, { recursive: true });
+      writeFileSync(REPORTING_HARNESSES_PATH, JSON.stringify([...reportingHarnesses]));
+    } catch (err) {
+      console.error(`[turn-end-wake] could not persist reporting harnesses (${err instanceof Error ? err.message : String(err)}) — the next restart will re-learn`);
+    }
+  }
   const pending: Card[] = [];
   let droppedUnderFlood = 0;
   let lastSubmitAt = 0;
@@ -773,8 +802,8 @@ export function startTurnEndWake(): { stop: () => void } {
       // gets covered until it demonstrates otherwise.
       const h = sessions.get(stopped)?.harness;
       if (h && !reportingHarnesses.has(h)) {
-        reportingHarnesses.add(h);
-        console.log(`[turn-end-wake] harness "${h}" reports its own turn-ends — journal-quiet scanner stands down for it`);
+        rememberReportingHarness(h);
+        console.log(`[turn-end-wake] harness "${h}" reports its own turn-ends — journal-quiet scanner stands down for it (remembered)`);
       }
       // Fire-and-forget: the enrichment (prose read) is async; the push lands when it
       // returns. The spool + buffer tolerate the loose ordering under rapid transitions.
