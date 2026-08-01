@@ -250,6 +250,20 @@ export function extractLastAssistantFromProseText(text: string): string | null {
  */
 export async function readLastAssistantMessage(harnessSessionId: string): Promise<string | null> {
   if (!harnessSessionId) return null;
+  // BOUNDED RETRY (Lars 2026-08-01): the pi extension fires agent_settled the moment
+  // the response is done, but the journal's last-message write can lag a beat — so a
+  // single prose read at stop-time can come back empty and the card ships with NO
+  // payload ('the payload there is nothing in the message'). Retry a few times with a
+  // short gap: journal flush trails the signal, and the message appears a moment later.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const found = await readOnce(harnessSessionId);
+    if (found != null) return found;
+    if (attempt < 2) await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+  }
+  return null;
+}
+
+async function readOnce(harnessSessionId: string): Promise<string | null> {
   try {
     const proc = spawn([PROSE_BIN, "session", harnessSessionId, "--turns", "1", "--json"], { stdout: "pipe", stderr: "pipe" });
     const timer = setTimeout(() => {
