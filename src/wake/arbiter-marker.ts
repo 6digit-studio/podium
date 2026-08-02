@@ -30,6 +30,11 @@ export type ArbiterMarker = {
   /** The Arbiter's pi harness session id (from $PI_SESSION_ID at mark time) — the
    *  loop-guard identity when the seat runs under pi instead of Claude Code. */
   piSessionId: string | null;
+  /** The Arbiter's OMP harness session id (derived from the on-disk journal at mark
+   *  time) — the loop-guard identity when the seat runs under OMP, pi's descendant.
+   *  OMP exports no *_SESSION_ID env, so mark-self derives it from the newest journal
+   *  uuid under ~/.omp/agent/sessions, exactly as Podium's reader does. */
+  ompSessionId: string | null;
   /** Epoch ms when this session was marked. */
   since: number;
 };
@@ -47,6 +52,7 @@ export function readArbiterMarker(path = MARKER_PATH): ArbiterMarker | null {
       herdrPane: typeof m.herdrPane === "string" && m.herdrPane.length > 0 ? m.herdrPane : undefined,
       claudeSessionId: typeof m.claudeSessionId === "string" && m.claudeSessionId.length > 0 ? m.claudeSessionId : null,
       piSessionId: typeof m.piSessionId === "string" && m.piSessionId.length > 0 ? m.piSessionId : null,
+      ompSessionId: typeof m.ompSessionId === "string" && m.ompSessionId.length > 0 ? m.ompSessionId : null,
       since: typeof m.since === "number" ? m.since : 0,
     };
   } catch {

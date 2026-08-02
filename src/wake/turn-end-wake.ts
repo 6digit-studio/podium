@@ -672,12 +672,17 @@ export function startTurnEndWake(): { stop: () => void } {
     // carries piSessionId instead (same Podium sessionId, different harness env). The
     // guard matches whichever the seat actually runs under.
     const arbiterPiId = marker?.piSessionId ?? null;
+    // omp-harness loop-guard identity: OMP is pi's descendant (same Podium sessionId,
+    // own root). mark-self derives its id from the on-disk journal and stamps it
+    // here; the id guard below therefore excludes the OMP Arbiter's own turn-ends
+    // the same way it does pi's — closing the OMP self-wake loop.
+    const arbiterOmpId = marker?.ompSessionId ?? null;
     const arbiterZmxSession = marker?.zmxSession ?? null;
     // The ACP arbiter's live harness (claude) uuid, resolved from the persona registry —
     // the loop-guard identity for the ACP transport (see shouldWakeArbiter). null when the
     // active transport is zmx or the satellite hasn't stamped it yet.
     const arbiterHarnessId = resolvePersona("arbiter").harnessSessionId ?? null;
-    const { wake, why } = shouldWakeArbiter(session, t.ts, arbiterClaudeId ?? arbiterPiId, arbiterZmxSession, lastWokeForSession, arbiterHarnessId);
+    const { wake, why } = shouldWakeArbiter(session, t.ts, arbiterClaudeId ?? arbiterPiId ?? arbiterOmpId, arbiterZmxSession, lastWokeForSession, arbiterHarnessId);
     if (!wake || !session) {
       console.log(`[turn-end-wake] ${t.sessionId} — not waking: ${why}`);
       return;

@@ -265,6 +265,21 @@ describe("turn-end gate (shouldWakeArbiter)", () => {
     expect(r.why).toContain("loop guard");
   });
 
+  test("OMP LOOP GUARD: the OMP arbiter's own session id never wakes it", () => {
+    // OMP is pi's descendant — no *_SESSION_ID env, so mark-self derives the id from the
+    // on-disk journal and passes it through the same arbiterClaudeId slot. Its own
+    // turn-ends must never wake it (the OMP self-wake loop this guard closes).
+    const r = shouldWakeArbiter(
+      sess("019fc26d-e7ef-7000-9349-8cc54080e7bd", "/Users/larsde/src/6digit-arbiter", "6digit-arbiter"),
+      now,
+      "019fc26d-e7ef-7000-9349-8cc54080e7bd", // the OMP-derived arbiter id
+      null,
+      new Map(),
+    );
+    expect(r.wake).toBe(false);
+    expect(r.why).toContain("loop guard");
+  });
+
   test("LOOP GUARD: the arbiter's own zmx lane never wakes it (Cursor w/ null claudeSessionId)", () => {
     const r = shouldWakeArbiter(
       sess("cursor-conv-id", "/Users/x/src/6digit-arbiter", "Arbiter", "supa-arb"),
