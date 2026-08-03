@@ -325,10 +325,59 @@ describe("turn-end gate (shouldWakeArbiter)", () => {
     expect(r.wake).toBe(true);
   });
 
-  test("backplane (Victoria) repo never wakes", () => {
-    const r = shouldWakeArbiter(sess("v", `${process.env.HOME}/src/6digit-victoria`), now, "arb-id", "supa-arb", new Map());
+  // ── BACKPLANE IS AN IDENTITY, NOT A GROUND (2026-08-03) ────────────────────────
+  // The gate used to suppress by cwd prefix on ~/src/6digit-victoria. That lens never
+  // once matched Victoria (cordial parks her journal outside every root Podium scans, so
+  // she is not a SessionRecord at all) and matched every WORKER sent into her repo — the
+  // commissioned fix-session 019fc624 landed 9304f1d and its turn-end was swallowed.
+  // Both directions are pinned below: the fabric stays silent, work on the fabric reports.
+  test("the BACKPLANE AGENT never wakes — Victoria's own minted session, wherever she runs", () => {
+    const r = shouldWakeArbiter(
+      sess("cordial-victoria-2026-08-03T05-38-03-699Z", `${process.env.HOME}/src/6digit-victoria`),
+      now,
+      "arb-id",
+      "supa-arb",
+      new Map(),
+    );
     expect(r.wake).toBe(false);
-    expect(r.why).toContain("backplane");
+    expect(r.why).toContain("backplane agent");
+  });
+
+  test("the backplane agent stays silent even outside her repo — identity, not cwd", () => {
+    const r = shouldWakeArbiter(
+      sess("cordial-victoria-2026-08-03T05-38-03-699Z", "/Users/larsde/src/6digit-cordial"),
+      now,
+      "arb-id",
+      "supa-arb",
+      new Map(),
+    );
+    expect(r.wake).toBe(false);
+    expect(r.why).toContain("backplane agent");
+  });
+
+  test("REGRESSION: a COMMISSIONED WORKER in the backplane repo WAKES (019fc624, the swallowed landing)", () => {
+    // The exact session and cwd the old cwd guard stamped "backplane repo" in wake.out.log
+    // while it was landing a real commit. A worker carries a harness uuid, never the mint.
+    const r = shouldWakeArbiter(
+      sess("019fc624-e63e-7000-b126-b17271732309", `${process.env.HOME}/src/6digit-victoria`, "flywheel-fix"),
+      now,
+      "arb-id",
+      "supa-arb",
+      new Map(),
+    );
+    expect(r.wake).toBe(true);
+    expect(r.why).toContain("main-session turn end");
+  });
+
+  test("a worker in a SUBDIR of the backplane repo wakes too (worktrees are work)", () => {
+    const r = shouldWakeArbiter(
+      sess("51c8dabc-f859-4d7a-ad64-cde16d294745", `${process.env.HOME}/src/6digit-victoria/concepts`),
+      now,
+      "arb-id",
+      "supa-arb",
+      new Map(),
+    );
+    expect(r.wake).toBe(true);
   });
 
   test("de-dupes a recent wake for the same session", () => {

@@ -87,9 +87,19 @@ describe("shouldSurfacePrompt — gate", () => {
     expect(shouldSurfacePrompt(event(), arbiterRecord, null, "supa-arbiter").surface).toBe(false);
   });
 
-  test("backplane repo never surfaces (same lens as the turn-end gate)", () => {
-    const victoria = event({ cwd: `${process.env.HOME}/src/6digit-victoria/notes` });
-    expect(shouldSurfacePrompt(victoria, undefined, null, null).surface).toBe(false);
+  // Same 2026-08-03 correction as the turn-end gate: backplane is WHO, not WHERE. Lars
+  // steering a worker inside Victoria's repo is Lars steering a worker — the old cwd lens
+  // dropped exactly that (37efb67a, "profile picture generation … fucking fallbacks").
+  test("the BACKPLANE AGENT's own session never surfaces (identity, not cwd)", () => {
+    const victoria = event({ sessionId: "cordial-victoria-2026-08-03T05-38-03-699Z" });
+    const r = shouldSurfacePrompt(victoria, undefined, null, null);
+    expect(r.surface).toBe(false);
+    expect(r.why).toContain("backplane agent");
+  });
+
+  test("REGRESSION: Lars steering a WORKER inside the backplane repo DOES surface", () => {
+    const worker = event({ sessionId: "37efb67a-c15d-4d77-9e8d-8b7d3bfbe4a5", cwd: `${process.env.HOME}/src/6digit-victoria` });
+    expect(shouldSurfacePrompt(worker, undefined, null, null).surface).toBe(true);
   });
 
   test("an UNKNOWN session still surfaces — the hook carries cwd in-band", () => {

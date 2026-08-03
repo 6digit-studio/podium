@@ -37,6 +37,7 @@ import { discoverZmxDir } from "./zmx-discover";
 // transport (herdr pane, zmx lane, or ACP) from the registry + marker, so a herdr
 // seat delivers exactly like the turn-end organ does. Same absolute-path import.
 import { personaSend, resolvePersona } from "/Users/larsde/src/6digit-cordial/src/bun/persona-send";
+import { BACKPLANE_AGENT_WHY, isBackplaneAgentSession } from "./backplane";
 
 // Same launchd blindness guard as turn-end-wake (idempotent when it already ran).
 if (!process.env.ZMX_DIR) {
@@ -55,7 +56,8 @@ const ZMX_SUBMIT = "/Users/larsde/src/6digit-cordial/src/bun/zmx-submit";
 const STORE_DIR = join(homedir(), ".6digit-cordial");
 // Same durable agent-sink record as turn-end-wake — one spool for everything the sink saw.
 const SPOOL_PATH = join(STORE_DIR, "agent-spool.jsonl");
-const VICTORIA_REPO = process.env.CORDIAL_VICTORIA_REPO ?? join(homedir(), "src", "6digit-victoria");
+// (Backplane suppression is by IDENTITY now — see backplane.ts. No repo constant here:
+// a worker sent to fix Victoria is a worker, and Lars steering it must reach the Arbiter.)
 const RECONNECT_MS = 3000;
 
 // The same clock + HARD clamp constants as the turn-end sink ("rate-clamp it like the
@@ -103,7 +105,8 @@ export type PromptEvent = { sessionId: string; prompt: string; ts: number; cwd?:
  * then GENUINENESS (a harness-injected user turn is nobody talking — see
  * isHarnessInjected), then the same loop guards as the turn-end gate: never surface Lars talking to the
  * ARBITER itself (the Arbiter already has those words — and a surfaced copy would ride
- * a delivery whose own hook re-fires), and never surface backplane-repo traffic.
+ * a delivery whose own hook re-fires), and never surface the backplane agent's own traffic
+ * (by IDENTITY — a worker in her repo is a worker; see backplane.ts).
  * An UNKNOWN session is fine here — the hook carries cwd in-band, so the card can be
  * labeled without a Podium record (CHILD_SESSION claudes write no journal).
  */
@@ -122,8 +125,8 @@ export function shouldSurfacePrompt(
   if (arbiterZmxSession && lane === arbiterZmxSession) {
     return { surface: false, why: "arbiter's own zmx lane (loop guard)" };
   }
-  const cwd = event.cwd ?? session?.cwd;
-  if (cwd && cwd.startsWith(VICTORIA_REPO)) return { surface: false, why: "backplane repo" };
+  if (isBackplaneAgentSession(event.sessionId) || isBackplaneAgentSession(session?.sessionId))
+    return { surface: false, why: BACKPLANE_AGENT_WHY };
   return { surface: true, why: "unmarked prompt — Lars direct to a worker" };
 }
 

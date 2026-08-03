@@ -23,6 +23,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { spawn } from "bun";
+import { BACKPLANE_AGENT_WHY, isBackplaneAgentSession } from "./backplane";
 import { readArbiterMarker } from "./arbiter-marker";
 import { discoverZmxDir } from "./zmx-discover";
 // NOTE: no inference import here, deliberately. The Arbiter's feed contains NO model output
@@ -72,8 +73,9 @@ function loadReportingHarnesses(): Set<string> {
   }
   return new Set();
 }
-// Backplane coordination repos (Victoria) never wake the Arbiter (same lens the wall applies).
-const VICTORIA_REPO = process.env.CORDIAL_VICTORIA_REPO ?? join(homedir(), "src", "6digit-victoria");
+// Backplane coordination agents (Victoria) never wake the Arbiter — by IDENTITY, not by
+// cwd. See backplane.ts for why the old cwd lens swallowed every commissioned worker in
+// her repo while never once matching her.
 const RECONNECT_MS = 3000;
 
 // The clock period is tunable (how chatty the arbiter's ambient feed is)…
@@ -525,7 +527,7 @@ export function shouldWakeArbiter(
   if (arbiterZmxSession && session.zmxSession === arbiterZmxSession) {
     return { wake: false, why: "arbiter's own zmx lane (loop guard)" };
   }
-  if (session.cwd.startsWith(VICTORIA_REPO)) return { wake: false, why: "backplane repo" };
+  if (isBackplaneAgentSession(session.sessionId)) return { wake: false, why: BACKPLANE_AGENT_WHY };
   const last = lastWokeForSession.get(session.sessionId) ?? 0;
   if (ts - last < WAKE_DEDUP_MS) return { wake: false, why: "de-duped (recent wake for this session)" };
   return { wake: true, why: "main-session turn end" };
