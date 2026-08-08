@@ -264,13 +264,13 @@ describe("turn-end gate (shouldWakeArbiter)", () => {
   const now = 1_000_000;
 
   test("unknown session → no wake (no context to judge)", () => {
-    const r = shouldWakeArbiter(undefined, now, "arb-id", "supa-arb", new Map());
+    const r = shouldWakeArbiter(undefined, now, "arb-id", new Map());
     expect(r.wake).toBe(false);
     expect(r.why).toContain("unknown session");
   });
 
   test("LOOP GUARD: the arbiter's own claude session id never wakes it", () => {
-    const r = shouldWakeArbiter(sess("arb-id", "/Users/x/src/koru"), now, "arb-id", "supa-arb", new Map());
+    const r = shouldWakeArbiter(sess("arb-id", "/Users/x/src/koru"), now, "arb-id", new Map());
     expect(r.wake).toBe(false);
     expect(r.why).toContain("loop guard");
   });
@@ -283,34 +283,36 @@ describe("turn-end gate (shouldWakeArbiter)", () => {
       sess("019fc26d-e7ef-7000-9349-8cc54080e7bd", "/Users/larsde/src/6digit-arbiter", "6digit-arbiter"),
       now,
       "019fc26d-e7ef-7000-9349-8cc54080e7bd", // the OMP-derived arbiter id
-      null,
       new Map(),
     );
     expect(r.wake).toBe(false);
     expect(r.why).toContain("loop guard");
   });
 
-  test("LOOP GUARD: the arbiter's own zmx lane never wakes it (Cursor w/ null claudeSessionId)", () => {
-    const r = shouldWakeArbiter(
-      sess("cursor-conv-id", "/Users/x/src/6digit-arbiter", "Arbiter", "supa-arb"),
-      now,
-      null,
-      "supa-arb",
-      new Map(),
-    );
-    expect(r.wake).toBe(false);
-    expect(r.why).toContain("zmx lane");
+  // WHERE THE THIRD GUARD ARM WENT (2026-08-08). There used to be a zmx-LANE arm here for
+  // a seat whose marker carried no session id (a Cursor/Composer Arbiter): match the lane
+  // instead. It died with zmx — mark-self stopped writing a lane, so its comparison value
+  // was permanently null and the arm could not fire. The case it covered is now refused
+  // one level up: the sink will not DELIVER to a seat it cannot identify (see flush's
+  // "no resolvable session id" hold), so an unguardable seat holds its cards rather than
+  // risking the loop. This pins the consequence that matters — with no identity resolved,
+  // the gate no longer silently passes the Arbiter's own turn-end as a wakeable worker.
+  test("with NO arbiter identity resolved, the gate cannot exclude the seat — the sink must not deliver", () => {
+    const r = shouldWakeArbiter(sess("cursor-conv-id", "/Users/x/src/6digit-arbiter", "Arbiter"), now, null, new Map());
+    // Nothing here can tell this apart from a worker; that is exactly why delivery is
+    // refused upstream instead of being gated here on a field nobody writes any more.
+    expect(r.wake).toBe(true);
+    expect(r.why).toContain("main-session turn end");
   });
 
   test("ACP LOOP GUARD: the ACP arbiter's own harness session id never wakes it", () => {
     // Under ACP transport the arbiter is a satellite-spawned claude session whose turn-ends
-    // post to Podium under a claude uuid that is NOT the zmx marker's — only the persona
+    // post to Podium under a claude uuid that is NOT the marker's — only the persona
     // registry's live harnessSessionId identifies it. Its own turn must never wake it.
     const r = shouldWakeArbiter(
       sess("acp-claude-uuid", "/Users/x/src/6digit-war-room", "War Room Orientation", "launcher-supervision"),
       now,
-      "arb-id", // zmx marker claude id — deliberately different
-      "supa-arb", // zmx lane — deliberately different
+      "arb-id", // the marker's own seat id — deliberately different
       new Map(),
       "acp-claude-uuid", // arbiterHarnessId (ACP session's live uuid)
     );
@@ -323,7 +325,6 @@ describe("turn-end gate (shouldWakeArbiter)", () => {
       sess("worker-x", "/Users/x/src/6digit-war-room", "some work", "supa-worker"),
       now,
       "arb-id",
-      "supa-arb",
       new Map(),
       null, // no ACP identity resolved yet
     );
@@ -331,7 +332,7 @@ describe("turn-end gate (shouldWakeArbiter)", () => {
   });
 
   test("a non-arbiter session in a work repo wakes", () => {
-    const r = shouldWakeArbiter(sess("worker-1", "/Users/x/src/koru", "fix parser", "supa-worker"), now, "arb-id", "supa-arb", new Map());
+    const r = shouldWakeArbiter(sess("worker-1", "/Users/x/src/koru", "fix parser", "supa-worker"), now, "arb-id", new Map());
     expect(r.wake).toBe(true);
   });
 
@@ -346,7 +347,6 @@ describe("turn-end gate (shouldWakeArbiter)", () => {
       sess("cordial-victoria-2026-08-03T05-38-03-699Z", `${process.env.HOME}/src/6digit-victoria`),
       now,
       "arb-id",
-      "supa-arb",
       new Map(),
     );
     expect(r.wake).toBe(false);
@@ -358,7 +358,6 @@ describe("turn-end gate (shouldWakeArbiter)", () => {
       sess("cordial-victoria-2026-08-03T05-38-03-699Z", "/Users/larsde/src/6digit-cordial"),
       now,
       "arb-id",
-      "supa-arb",
       new Map(),
     );
     expect(r.wake).toBe(false);
@@ -372,7 +371,6 @@ describe("turn-end gate (shouldWakeArbiter)", () => {
       sess("019fc624-e63e-7000-b126-b17271732309", `${process.env.HOME}/src/6digit-victoria`, "flywheel-fix"),
       now,
       "arb-id",
-      "supa-arb",
       new Map(),
     );
     expect(r.wake).toBe(true);
@@ -384,7 +382,6 @@ describe("turn-end gate (shouldWakeArbiter)", () => {
       sess("51c8dabc-f859-4d7a-ad64-cde16d294745", `${process.env.HOME}/src/6digit-victoria/concepts`),
       now,
       "arb-id",
-      "supa-arb",
       new Map(),
     );
     expect(r.wake).toBe(true);
@@ -392,7 +389,7 @@ describe("turn-end gate (shouldWakeArbiter)", () => {
 
   test("de-dupes a recent wake for the same session", () => {
     const seen = new Map<string, number>([["worker-1", now]]);
-    const r = shouldWakeArbiter(sess("worker-1", "/Users/x/src/koru"), now + 1000, "arb-id", "supa-arb", seen);
+    const r = shouldWakeArbiter(sess("worker-1", "/Users/x/src/koru"), now + 1000, "arb-id", seen);
     expect(r.wake).toBe(false);
     expect(r.why).toContain("de-duped");
   });

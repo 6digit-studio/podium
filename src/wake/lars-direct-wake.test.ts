@@ -55,7 +55,7 @@ describe("the genuineness filter — harness-injected user turns are nobody talk
 
   test("the gate skips a harness-injected turn even though it is unmarked", () => {
     const session = { sessionId: "worker-1", cwd: "/Users/larsde/src/koru", title: "koru", zmxSession: "supa-worker" };
-    const { surface, why } = shouldSurfacePrompt(event({ prompt: taskNotification }), session, null, null);
+    const { surface, why } = shouldSurfacePrompt(event({ prompt: taskNotification }), session, null);
     expect(surface).toBe(false);
     expect(why).toContain("harness-injected");
   });
@@ -65,26 +65,35 @@ describe("shouldSurfacePrompt — gate", () => {
   const session = { sessionId: "worker-1", cwd: "/Users/larsde/src/koru", title: "koru", zmxSession: "supa-worker" };
 
   test("surfaces an unmarked worker prompt", () => {
-    const { surface, why } = shouldSurfacePrompt(event(), session, "arbiter-claude-id", "supa-arbiter");
+    const { surface, why } = shouldSurfacePrompt(event(), session, "arbiter-claude-id");
     expect(surface).toBe(true);
     expect(why).toContain("Lars direct");
   });
 
   test("skips marked prompts", () => {
-    expect(shouldSurfacePrompt(event({ prompt: "📨 routed" }), session, null, null).surface).toBe(false);
-    expect(shouldSurfacePrompt(event({ prompt: "🎙 voice" }), session, null, null).surface).toBe(false);
+    expect(shouldSurfacePrompt(event({ prompt: "📨 routed" }), session, null).surface).toBe(false);
+    expect(shouldSurfacePrompt(event({ prompt: "🎙 voice" }), session, null).surface).toBe(false);
   });
 
   test("loop guard: never surfaces Lars talking to the ARBITER itself (claude id)", () => {
-    const { surface, why } = shouldSurfacePrompt(event({ sessionId: "arbiter-claude-id" }), undefined, "arbiter-claude-id", null);
+    const { surface, why } = shouldSurfacePrompt(event({ sessionId: "arbiter-claude-id" }), undefined, "arbiter-claude-id");
     expect(surface).toBe(false);
     expect(why).toContain("loop guard");
   });
 
-  test("loop guard: matches the arbiter's zmx lane too (harness-agnostic — event lane OR record lane)", () => {
-    expect(shouldSurfacePrompt(event({ zmxSession: "supa-arbiter" }), undefined, null, "supa-arbiter").surface).toBe(false);
-    const arbiterRecord = { ...session, zmxSession: "supa-arbiter" };
-    expect(shouldSurfacePrompt(event(), arbiterRecord, null, "supa-arbiter").surface).toBe(false);
+  // The zmx-LANE arm that used to sit beside the id guard died with zmx on 2026-08-08
+  // (mark-self writes no lane, so it could never match). It was ALSO the only thing
+  // covering this organ's real defect: the caller read `marker.claudeSessionId` directly,
+  // which is null under a pi or OMP seat, so the id guard was a no-op for those harnesses
+  // and the lane arm was silently carrying the loop protection. The caller now resolves
+  // the seat through persona-send, which returns whichever *SessionId the ACTIVE harness
+  // stamped — so the ONE remaining guard holds for all of them.
+  test("loop guard holds whatever harness the seat runs under — it is one id, resolved by the seam", () => {
+    for (const seatId of ["arbiter-claude-uuid", "019fc26d-e7ef-7000-9349-8cc54080e7bd", "pi-seat-id"]) {
+      const r = shouldSurfacePrompt(event({ sessionId: seatId }), undefined, seatId);
+      expect(r.surface).toBe(false);
+      expect(r.why).toContain("loop guard");
+    }
   });
 
   // Same 2026-08-03 correction as the turn-end gate: backplane is WHO, not WHERE. Lars
@@ -92,18 +101,18 @@ describe("shouldSurfacePrompt — gate", () => {
   // dropped exactly that (37efb67a, "profile picture generation … fucking fallbacks").
   test("the BACKPLANE AGENT's own session never surfaces (identity, not cwd)", () => {
     const victoria = event({ sessionId: "cordial-victoria-2026-08-03T05-38-03-699Z" });
-    const r = shouldSurfacePrompt(victoria, undefined, null, null);
+    const r = shouldSurfacePrompt(victoria, undefined, null);
     expect(r.surface).toBe(false);
     expect(r.why).toContain("backplane agent");
   });
 
   test("REGRESSION: Lars steering a WORKER inside the backplane repo DOES surface", () => {
     const worker = event({ sessionId: "37efb67a-c15d-4d77-9e8d-8b7d3bfbe4a5", cwd: `${process.env.HOME}/src/6digit-victoria` });
-    expect(shouldSurfacePrompt(worker, undefined, null, null).surface).toBe(true);
+    expect(shouldSurfacePrompt(worker, undefined, null).surface).toBe(true);
   });
 
   test("an UNKNOWN session still surfaces — the hook carries cwd in-band", () => {
-    const { surface } = shouldSurfacePrompt(event(), undefined, "arbiter-claude-id", "supa-arbiter");
+    const { surface } = shouldSurfacePrompt(event(), undefined, "arbiter-claude-id");
     expect(surface).toBe(true);
   });
 });

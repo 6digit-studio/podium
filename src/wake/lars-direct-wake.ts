@@ -5,11 +5,11 @@
 // session → its UserPromptSubmit hook POSTs the prompt verbatim to Podium
 // (:7878/prompts) → Podium relays it on /events as {kind:"prompt"} → THIS organ applies
 // the PROVENANCE FILTER and delivers the passers as cards into the marked Arbiter
-// session's TUI via the same spool-first, clamped agent-sink pattern.
+// session's TUI through the same spool-first, clamped agent-sink pattern.
 //
 // THE PROVENANCE FILTER IS THE WHOLE TRICK (frag-provenance-marker, inverted): every
 // message routed through the fleet's writers carries a leading sentinel — 📨 for
-// zmx-submit deliveries (Arbiter cues, agent-sink briefs, wakes), 🎙 for voice. A
+// fleet-routed deliveries (Arbiter cues, agent-sink briefs, wakes), 🎙 for voice. A
 // worker's incoming prompt with NO leading marker is therefore, by definition, LARS
 // TALKING TO THAT WORKER DIRECTLY. The narrator's readLarsVerbatim (6digit-cordial)
 // already uses this exact filter; this organ is its proactive twin — instead of the
@@ -26,25 +26,15 @@
 // turn-end cards and prompt cards are different event classes with one consumer each.
 
 import { basename } from "node:path";
-import { spawn } from "bun";
-import { readArbiterMarker } from "./arbiter-marker";
-import { discoverZmxDir } from "./zmx-discover";
-// The transport-agnostic delivery seam — the same import turn-end-wake uses. The
-// lars-direct organ was zmx-only: it read marker.zmxSession (null under herdr) and
-// held every card with "no arbiter marked". persona-send resolves the seat's ACTIVE
-// transport (herdr pane, zmx lane, or ACP) from the registry + marker, so a herdr
-// seat delivers exactly like the turn-end organ does. Same absolute-path import.
+// The transport-agnostic delivery seam — the same import turn-end-wake uses. This organ
+// once read marker.zmxSession directly, which was null under herdr, so it held every card
+// with "no arbiter marked". persona-send resolves the seat's ACTIVE road (a herdr pane or
+// ACP) from the registry + marker. Same absolute-path import.
 import { personaSend, resolvePersona } from "/Users/larsde/src/6digit-cordial/src/bun/persona-send";
 import { BACKPLANE_AGENT_WHY, isBackplaneAgentSession } from "./backplane";
 // The agent sink's queue of record — the same module and the same shared spool file the
 // turn-end organ drains, with this organ's own cursor. See agent-spool.ts for the horizon.
 import * as spool from "./agent-spool";
-
-// Same launchd blindness guard as turn-end-wake (idempotent when it already ran).
-if (!process.env.ZMX_DIR) {
-  const dir = discoverZmxDir();
-  if (dir) process.env.ZMX_DIR = dir;
-}
 
 const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
 // The Cordial signals bus (:6285) — a passing Lars-direct steer is ALSO fired there so
@@ -53,7 +43,6 @@ const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
 // as session-turn-end. Best-effort — a down bus never blocks the Arbiter delivery.
 const SIGNALS_URL = process.env.CORDIAL_SIGNALS_URL ?? "http://127.0.0.1:6285";
 const SIGNALS_FIRE_TIMEOUT_MS = Number.parseInt(process.env.CORDIAL_SIGNALS_FIRE_TIMEOUT_MS ?? "2500", 10);
-const ZMX_SUBMIT = "/Users/larsde/src/6digit-cordial/src/bun/zmx-submit";
 // The spool + its cursors live under ~/.6digit-cordial; agent-spool.ts owns those paths now.
 // (Backplane suppression is by IDENTITY now — see backplane.ts. No repo constant here:
 // a worker sent to fix Victoria is a worker, and Lars steering it must reach the Arbiter.)
@@ -116,17 +105,15 @@ export function shouldSurfacePrompt(
   event: PromptEvent,
   session: PromptSessionRecord | undefined,
   arbiterClaudeId: string | null,
-  arbiterZmxSession: string | null,
 ): { surface: boolean; why: string } {
   if (!isLarsDirect(event.prompt)) return { surface: false, why: "marked (📨/🎙) — fleet-routed, not Lars" };
   if (isHarnessInjected(event.prompt)) return { surface: false, why: "harness-injected user turn (task-notification/system tag) — not a human prompt" };
   if (arbiterClaudeId && event.sessionId === arbiterClaudeId) {
     return { surface: false, why: "arbiter's own session (loop guard)" };
   }
-  const lane = event.zmxSession ?? session?.zmxSession;
-  if (arbiterZmxSession && lane === arbiterZmxSession) {
-    return { surface: false, why: "arbiter's own zmx lane (loop guard)" };
-  }
+  // The zmx-lane arm that stood here died with zmx on 2026-08-08: mark-self no longer
+  // writes a lane, so its comparison value was permanently null. See shouldWakeArbiter
+  // for where its protection went (the sink refuses an unguardable seat outright).
   if (isBackplaneAgentSession(event.sessionId) || isBackplaneAgentSession(session?.sessionId))
     return { surface: false, why: BACKPLANE_AGENT_WHY };
   return { surface: true, why: "unmarked prompt — Lars direct to a worker" };
@@ -167,16 +154,6 @@ export function composePromptBrief(cards: PromptCard[], held: string | null): st
   const body = lines.length ? `\n${lines.join("\n")}` : "";
   const missed = held ? `\n${held}` : "";
   return `SIGNALS — ${cards.length} card(s) on your agent sink (Lars direct steers):${body}${missed}\n` + `— cordial signals bus (agent sink)`;
-}
-
-/** `zmx list` prints one `name=<session>\tpid=...` line per live session. */
-async function zmxSessionAlive(name: string): Promise<boolean> {
-  const proc = spawn(["zmx", "list"], { stdout: "pipe", stderr: "pipe" });
-  const out = await new Response(proc.stdout).text();
-  if ((await proc.exited) !== 0) {
-    throw new Error(`zmx list exited ${proc.exitCode}: ${(await new Response(proc.stderr).text()).trim()}`);
-  }
-  return out.split("\n").some((l) => l.trim().startsWith(`name=${name}\t`) || l.trim() === `name=${name}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -261,27 +238,20 @@ export function startLarsDirectWake(): { stop: () => void } {
     const drained = spool.take({ sink: "lars-direct", want: CLAMP_MAX_CARDS_PER_SUBMIT, resume: resuming, now });
     const held = spool.heldSummary(drained, now);
     if (drained.cards.length === 0 && held == null) return;
-    // Resolve the arbiter persona live — the same seam turn-end-wake uses. The old
-    // zmx-only read (marker.zmxSession → null under herdr) held every card with
-    // "no arbiter marked"; persona-send resolves the ACTIVE transport.
+    // Resolve the arbiter persona live — the same seam turn-end-wake uses. This organ
+    // once read marker.zmxSession directly, which was null under herdr, so it held every
+    // card with "no arbiter marked"; persona-send resolves the ACTIVE road.
     const r = resolvePersona("arbiter");
-    if (r.transport === "zmx") {
-      if (!r.zmxSession) return hold("no arbiter marked");
-      let alive: boolean;
-      try {
-        alive = await zmxSessionAlive(r.zmxSession);
-      } catch (err) {
-        return hold(`zmx list failed (${err instanceof Error ? err.message : String(err)})`);
-      }
-      if (!alive) return hold(`arbiter ${r.zmxSession} not alive in zmx list`);
-    } else if (r.transport === "herdr") {
+    if (r.transport === "herdr") {
       // herdr: hold when the marked pane is gone; deliverability is persona-send's job.
       if (!r.herdrPane) return hold("no herdr pane marked");
     } else {
       if (!r.acp) return hold("no ACP arbiter coords");
-      if (!r.harnessSessionId)
-        return hold("ACP arbiter has no harnessSessionId (satellite not stamping) — holding to avoid a wake loop");
     }
+    // Same refusal as the turn-end sink, for the same reason: a seat we cannot identify
+    // cannot be loop-guarded, and a wake loop is unrecoverable while a hold is not.
+    if (!r.harnessSessionId)
+      return hold(`arbiter on ${r.transport} has no resolvable session id — holding to avoid a wake loop`);
     if (Date.now() - lastSubmitAt < CLAMP_MIN_SUBMIT_INTERVAL_MS) return;
     lastHoldReason = null;
 
@@ -311,8 +281,14 @@ export function startLarsDirectWake(): { stop: () => void } {
   // --- the prompt monitor (provenance gate → push) ---
   function onPrompt(event: PromptEvent): void {
     const session = sessions.get(event.sessionId);
-    const marker = readArbiterMarker();
-    const { surface, why } = shouldSurfacePrompt(event, session, marker?.claudeSessionId ?? null, marker?.zmxSession ?? null);
+    // THE SEAT'S IDENTITY COMES FROM THE SEAM, not from one field of the marker. This read
+    // was `marker?.claudeSessionId ?? null`, which is null the moment the Arbiter runs under
+    // pi or OMP — so the loop guard below was a no-op for those harnesses and the only thing
+    // catching it was the zmx-lane arm, which is now gone. resolvePersona returns whichever
+    // *SessionId the active harness stamped (SEAT-CONTRACT §1.4), so the guard holds across
+    // all three and across the next one.
+    const arbiterSessionId = resolvePersona("arbiter").seatSessionId ?? null;
+    const { surface, why } = shouldSurfacePrompt(event, session, arbiterSessionId);
     if (!surface) {
       console.log(`[lars-direct-wake] ${event.sessionId} — not surfacing: ${why}`);
       return;

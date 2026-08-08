@@ -4,7 +4,7 @@
 // Podium (:7878/transitions) → Podium emits {kind:"transition", event:"stop"} on its
 // /events stream → THIS module gates which turn-ends are surprising enough to wake the
 // Arbiter, and delivers the passers as a batched brief into the marked Arbiter session's
-// TUI via the zmx-submit wrapper.
+// TUI through the transport-agnostic persona-send seam.
 //
 // It lives in the STANDALONE WAKE SERVICE (com.6digit.wake), sibling to Podium — the SAME
 // home as death-wake. The consumer first lived inside cordial's NARRATE process, a
@@ -25,34 +25,20 @@ import { basename, join } from "node:path";
 import { spawn } from "bun";
 import { BACKPLANE_AGENT_WHY, isBackplaneAgentSession } from "./backplane";
 import { readArbiterMarker } from "./arbiter-marker";
-import { discoverZmxDir } from "./zmx-discover";
 // The agent sink's queue of record. The spool FILE holds the cards; this module owns the
 // cursor, the staleness horizon and the seat-claim collapse. See its header for the
 // incident that moved the queue out of memory and onto disk.
 import * as spool from "./agent-spool";
 // NOTE: no inference import here, deliberately. The Arbiter's feed contains NO model output
 // — see trimTailForBrief below for the ruling that removed it.
-// The transport-agnostic delivery seam. The agent sink no longer hardwires zmx-submit —
-// it addresses the "arbiter" PERSONA and persona-send resolves the active transport
-// (zmx TUI injection or the ACP hub) from the registry + live markers. An absolute-path
-// cross-repo import; the SEND fork lives once, shared with serve.ts.
+// The transport-agnostic delivery seam. The agent sink names no transport — it addresses
+// the "arbiter" PERSONA and persona-send resolves the active road (a herdr pane or the
+// ACP hub) from the registry + live markers. An absolute-path cross-repo import; the SEND
+// fork lives once, shared with serve.ts.
 import {
   personaSend,
   resolvePersona,
 } from "/Users/larsde/src/6digit-cordial/src/bun/persona-send";
-
-// Ensure zmx can find the supacode surface sockets even when launched by launchd. The
-// zmx-submit wrapper self-discovers ZMX_DIR in bash (so DELIVERY works regardless), but
-// our OWN in-process `zmx list` alive-check needs it in the environment.
-if (!process.env.ZMX_DIR) {
-  const dir = discoverZmxDir();
-  if (dir) {
-    process.env.ZMX_DIR = dir;
-    console.log(`[turn-end-wake] discovered ZMX_DIR=${dir}`);
-  } else {
-    console.error("[turn-end-wake] no ZMX_DIR found — zmx is blind; the arbiter alive-check + delivery may not work");
-  }
-}
 
 const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
 // The Cordial signals bus (:6285). A gated turn-end is ALSO fired here so the War Room
@@ -307,19 +293,9 @@ export function composeBrief(cards: Card[], held: string | null): string {
   return `SIGNALS — ${cards.length} card(s) on your agent sink:${body}${missed}\n` + `— cordial signals bus (agent sink)`;
 }
 
-/** `zmx list` prints one `name=<session>\tpid=...` line per live session. */
-async function zmxSessionAlive(name: string): Promise<boolean> {
-  const proc = spawn(["zmx", "list"], { stdout: "pipe", stderr: "pipe" });
-  const out = await new Response(proc.stdout).text();
-  if ((await proc.exited) !== 0) {
-    throw new Error(`zmx list exited ${proc.exitCode}: ${(await new Response(proc.stderr).text()).trim()}`);
-  }
-  return out.split("\n").some((l) => l.trim().startsWith(`name=${name}\t`) || l.trim() === `name=${name}`);
-}
-
 // ---------------------------------------------------------------------------
 // Last-assistant-message enrichment — the peek that lets the Arbiter classify a
-// turn WITHOUT a separate zmx-history read. We lean on prose (which already extracts
+// turn WITHOUT a separate scrollback read. We lean on prose (which already extracts
 // last messages from journals) rather than re-parsing JSONL here.
 // ---------------------------------------------------------------------------
 
@@ -516,7 +492,6 @@ export function shouldWakeArbiter(
   session: SessionRecord | undefined,
   ts: number,
   arbiterClaudeId: string | null,
-  arbiterZmxSession: string | null,
   lastWokeForSession: Map<string, number>,
   arbiterHarnessId: string | null = null,
 ): { wake: boolean; why: string } {
@@ -529,18 +504,21 @@ export function shouldWakeArbiter(
     return { wake: false, why: "arbiter's own session (loop guard)" };
   }
   // ACP LOOP GUARD: the ACP arbiter is a satellite-spawned claude session whose turn-ends
-  // ALSO post to Podium — but under a different claude uuid than the zmx marker's, so the
-  // guard above misses it. The persona registry carries the ACP session's LIVE harness id
+  // ALSO post to Podium — but under a different uuid than the marker's, so the guard
+  // above misses it. The persona registry carries the ACP session's LIVE harness id
   // (refreshed by the satellite each respawn); exclude it exactly the same way. Without this,
   // every brief the sink delivers over ACP would trigger a turn that wakes the arbiter again.
   if (arbiterHarnessId && session.sessionId === arbiterHarnessId) {
     return { wake: false, why: "arbiter's own ACP session (loop guard)" };
   }
-  // Harness-agnostic guard (Cursor/Composer): when claudeSessionId is null the id guard
-  // above is a no-op, but the marked zmx LANE still identifies the Arbiter's shell.
-  if (arbiterZmxSession && session.zmxSession === arbiterZmxSession) {
-    return { wake: false, why: "arbiter's own zmx lane (loop guard)" };
-  }
+  // There WAS a third arm here: match the marker's zmx LANE against the session's, for a
+  // harness (Cursor/Composer) that stamps no session id. It died with zmx on 2026-08-08 —
+  // mark-self no longer writes a lane, so the comparison value was permanently null and
+  // the arm could not fire. Its protection is NOT dropped, it moved somewhere stronger:
+  // the sink now REFUSES TO DELIVER to a seat whose session id it cannot resolve (see
+  // flush), so an unguardable seat holds its cards instead of risking the wake loop this
+  // arm existed to prevent. A guard that cannot fire is worse than no guard — it reads
+  // like coverage.
   if (isBackplaneAgentSession(session.sessionId)) return { wake: false, why: BACKPLANE_AGENT_WHY };
   const last = lastWokeForSession.get(session.sessionId) ?? 0;
   if (ts - last < WAKE_DEDUP_MS) return { wake: false, why: "de-duped (recent wake for this session)" };
@@ -549,7 +527,7 @@ export function shouldWakeArbiter(
 
 // ---------------------------------------------------------------------------
 // startTurnEndWake — the whole organ: Podium WS (sessions map + stop transitions),
-// the gate, the durable-spooled agent sink, the clamped zmx-submit delivery.
+// the gate, the durable-spooled agent sink, the clamped persona-send delivery.
 // ---------------------------------------------------------------------------
 
 export function startTurnEndWake(): { stop: () => void } {
@@ -626,22 +604,11 @@ export function startTurnEndWake(): { stop: () => void } {
       // it, otherwise a hold would silently eat cards it never delivered.
       return;
     }
-    // Resolve the arbiter persona live — the active transport (zmx | herdr | acp) and its
+    // Resolve the arbiter persona live — the active transport (herdr | acp) and its
     // coordinates re-read every tick, so a re-pointed registry/marker takes effect with
     // no restart. persona-send owns the actual dispatch; here we only gate + hold.
     const r = resolvePersona("arbiter");
-    if (r.transport === "zmx") {
-      // zmx: hold when the marked TUI lane is gone. A seat that blinks out loses nothing
-      // inside the horizon — the cards are still on the file and the next tick retries.
-      if (!r.zmxSession) return hold("no arbiter marked");
-      let alive: boolean;
-      try {
-        alive = await zmxSessionAlive(r.zmxSession);
-      } catch (err) {
-        return hold(`zmx list failed (${err instanceof Error ? err.message : String(err)})`);
-      }
-      if (!alive) return hold(`arbiter ${r.zmxSession} not alive in zmx list`);
-    } else if (r.transport === "herdr") {
+    if (r.transport === "herdr") {
       // herdr: hold when the marked pane is gone. Deliverability itself (is the pane in
       // `herdr agent list`?) is persona-send's job — its deliverHerdr validates against the
       // API's own inventory and fails loud if the marker is stale, which leaves the cursor
@@ -649,16 +616,19 @@ export function startTurnEndWake(): { stop: () => void } {
       // on the coordinate existing.
       if (!r.herdrPane) return hold("no herdr pane marked");
     } else {
-      // acp: hold when the persona has no hub coordinates…
+      // acp: hold when the persona has no hub coordinates.
       if (!r.acp) return hold("no ACP arbiter coords");
-      // …and — critically — REFUSE to deliver to an ACP arbiter whose live harness id we
-      // don't know. Without it the loop guard (shouldWakeArbiter) can't exclude the ACP
-      // arbiter's OWN turn-ends, so every brief we deliver would trigger a turn that wakes
-      // the arbiter again → runaway loop. Failing loud + holding is the only safe default;
-      // the satellite stamps harnessSessionId into the acp marker on each spawn.
-      if (!r.harnessSessionId)
-        return hold("ACP arbiter has no harnessSessionId (satellite not stamping) — holding to avoid a wake loop");
     }
+    // REFUSE to deliver to a seat whose session id we cannot resolve, on ANY road.
+    // Without it the loop guard (shouldWakeArbiter) cannot exclude the Arbiter's OWN
+    // turn-ends, so every brief we deliver would start a turn that wakes it again →
+    // runaway loop. This used to be an ACP-only check backed by a second guard arm that
+    // matched the marker's zmx lane; that arm died with zmx (mark-self stopped writing a
+    // lane), so the check is now where it always belonged — one refusal, every transport.
+    // Holding is the safe direction: the cards stay on the spool file and the next tick
+    // retries, where a wake loop is unrecoverable and floods the seat.
+    if (!r.harnessSessionId)
+      return hold(`arbiter on ${r.transport} has no resolvable session id — holding to avoid a wake loop`);
     // The rate clamp proper: even a misconfigured 100ms clock can't beat this.
     if (Date.now() - lastSubmitAt < CLAMP_MIN_SUBMIT_INTERVAL_MS) return;
     lastHoldReason = null;
@@ -668,9 +638,9 @@ export function startTurnEndWake(): { stop: () => void } {
     submitting = true;
     lastSubmitAt = Date.now();
     try {
-      // Delivery via the transport-agnostic seam. Under zmx it spawns the zmx-submit wrapper
-      // (which types the brief + a settled lone CR and re-arms ?1002/?1006 mouse-tracking);
-      // under acp it lands the brief as a war-room-sourced prompt on the Convex hub.
+      // Delivery via the transport-agnostic seam. Under herdr it pastes the brief into the
+      // marked pane and sends the Enter that submits it; under acp it lands the brief as a
+      // war-room-sourced prompt on the Convex hub.
       const sent = await personaSend("arbiter", brief);
       if (!sent.ok) {
         // Delivery failed. The cursor is NOT committed, so the cards are still on the file
@@ -706,12 +676,11 @@ export function startTurnEndWake(): { stop: () => void } {
     // here; the id guard below therefore excludes the OMP Arbiter's own turn-ends
     // the same way it does pi's — closing the OMP self-wake loop.
     const arbiterOmpId = marker?.ompSessionId ?? null;
-    const arbiterZmxSession = marker?.zmxSession ?? null;
     // The ACP arbiter's live harness (claude) uuid, resolved from the persona registry —
     // the loop-guard identity for the ACP transport (see shouldWakeArbiter). null when the
-    // active transport is zmx or the satellite hasn't stamped it yet.
+    // satellite hasn't stamped it yet.
     const arbiterHarnessId = resolvePersona("arbiter").harnessSessionId ?? null;
-    const { wake, why } = shouldWakeArbiter(session, t.ts, arbiterClaudeId ?? arbiterPiId ?? arbiterOmpId, arbiterZmxSession, lastWokeForSession, arbiterHarnessId);
+    const { wake, why } = shouldWakeArbiter(session, t.ts, arbiterClaudeId ?? arbiterPiId ?? arbiterOmpId, lastWokeForSession, arbiterHarnessId);
     if (!wake || !session) {
       console.log(`[turn-end-wake] ${t.sessionId} — not waking: ${why}`);
       return;
