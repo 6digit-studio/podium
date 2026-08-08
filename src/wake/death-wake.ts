@@ -12,13 +12,12 @@
 // inherit cordial's outage. ("Always-up" is only true while com.6digit.wake is loaded —
 // if it isn't, this never fires.)
 
-import { spawn } from "bun";
+import { personaSend } from "/Users/larsde/src/6digit-cordial/src/bun/persona-send";
 import { readArbiterMarker } from "./arbiter-marker";
 import { lastPlannedExit } from "./planned-exit";
 
 const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
 // The zmx-submit wrapper (self-discovers ZMX_DIR in bash, so a launchd child works).
-const ZMX_SUBMIT = "/Users/larsde/src/6digit-cordial/src/bun/zmx-submit";
 const RECONNECT_MS = 3000;
 const WAKE_DEDUP_MS = 300_000; // don't re-wake for the same dead session within 5 min
 // A recycle stamps the planned-exit ledger immediately before killing its TUI, but the
@@ -84,12 +83,18 @@ async function wakeArbiter(deadSessionId: string): Promise<void> {
   const msg =
     `⚠️ SESSION DIED — ${deadSessionId} stopped responding without ending its turn ` +
     `(crashed or hung). It fired no Stop; only its heartbeat gap caught it. Check on it.`;
+  // THROUGH THE SEAM, like every other organ. This spawned `zmx-submit` directly —
+  // hardwiring one transport in the one organ whose whole job is noticing that
+  // something died. persona-send has existed since 2026-07-17 precisely so no caller
+  // picks a road, turn-end-wake and lars-direct-wake both use it, and this was simply
+  // missed. It mattered on 2026-08-08: zmx has zero live lanes, so every death wake
+  // was delivered into nothing and logged a failure nobody read.
   try {
-    const p = spawn([ZMX_SUBMIT, marker.zmxSession, msg], { stdout: "pipe", stderr: "pipe" });
-    if ((await p.exited) !== 0) {
-      console.error(`[death-wake] zmx-submit to ${marker.zmxSession} failed: ${(await new Response(p.stderr).text()).trim()}`);
+    const sent = await personaSend("arbiter", msg);
+    if (!sent.ok) {
+      console.error(`[death-wake] persona-send to arbiter via ${sent.transport} failed: ${sent.error}`);
     } else {
-      console.log(`[death-wake] woke Arbiter ${marker.zmxSession} about dead session ${deadSessionId}`);
+      console.log(`[death-wake] woke Arbiter via ${sent.transport} about dead session ${deadSessionId}`);
     }
   } catch (err) {
     console.error(`[death-wake] wake threw: ${err instanceof Error ? err.message : String(err)}`);
