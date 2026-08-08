@@ -122,7 +122,7 @@ describe("prompt brief — Lars's words ride verbatim", () => {
 
   test("header carries identity; the prompt is delivered verbatim, in full, multi-line", () => {
     const msg = "two things:\n1. publish the post\n2. don't touch the parser yet";
-    const brief = composePromptBrief([card({ prompt: msg })], 0);
+    const brief = composePromptBrief([card({ prompt: msg })], null);
     expect(brief).toContain("SIGNALS — 1 card(s) on your agent sink (Lars direct steers):");
     expect(brief).toContain("⚡ lars-direct = koru (measured)");
     expect(brief).toContain("Lars → koru (/Users/larsde/src/koru)");
@@ -133,8 +133,15 @@ describe("prompt brief — Lars's words ride verbatim", () => {
     expect(brief).toContain("— cordial signals bus (agent sink)");
   });
 
-  test("flood drops are named in the brief, never silent", () => {
-    const brief = composePromptBrief([card()], 7);
-    expect(brief).toContain("+7 older card(s) dropped under flood");
+  test("what the horizon deleted is named in ONE line, never as cards", () => {
+    const brief = composePromptBrief([card()], "(7 card(s) held while the seat was empty, oldest 9h ago — deleted, not archived. The durable record is git, prose and Podium.)");
+    expect(brief).toContain("7 card(s) held while the seat was empty, oldest 9h ago");
+  });
+
+  test("a seat-claim brief is ZERO steers and the one line — a stale steer is awareness-only anyway", () => {
+    const brief = composePromptBrief([], "(412 card(s) held while the seat was empty, oldest 23d ago — deleted, not archived. The durable record is git, prose and Podium.)");
+    expect(brief).toContain("SIGNALS — 0 card(s) on your agent sink (Lars direct steers):");
+    expect(brief).not.toContain("⚡");
+    expect(brief.split("\n")).toHaveLength(3);
   });
 });

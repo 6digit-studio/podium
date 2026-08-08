@@ -25,9 +25,7 @@
 // the same shape death-wake already established. It does NOT double-deliver anything:
 // turn-end cards and prompt cards are different event classes with one consumer each.
 
-import { appendFileSync, mkdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
 import { spawn } from "bun";
 import { readArbiterMarker } from "./arbiter-marker";
 import { discoverZmxDir } from "./zmx-discover";
@@ -38,6 +36,9 @@ import { discoverZmxDir } from "./zmx-discover";
 // seat delivers exactly like the turn-end organ does. Same absolute-path import.
 import { personaSend, resolvePersona } from "/Users/larsde/src/6digit-cordial/src/bun/persona-send";
 import { BACKPLANE_AGENT_WHY, isBackplaneAgentSession } from "./backplane";
+// The agent sink's queue of record — the same module and the same shared spool file the
+// turn-end organ drains, with this organ's own cursor. See agent-spool.ts for the horizon.
+import * as spool from "./agent-spool";
 
 // Same launchd blindness guard as turn-end-wake (idempotent when it already ran).
 if (!process.env.ZMX_DIR) {
@@ -53,9 +54,7 @@ const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
 const SIGNALS_URL = process.env.CORDIAL_SIGNALS_URL ?? "http://127.0.0.1:6285";
 const SIGNALS_FIRE_TIMEOUT_MS = Number.parseInt(process.env.CORDIAL_SIGNALS_FIRE_TIMEOUT_MS ?? "2500", 10);
 const ZMX_SUBMIT = "/Users/larsde/src/6digit-cordial/src/bun/zmx-submit";
-const STORE_DIR = join(homedir(), ".6digit-cordial");
-// Same durable agent-sink record as turn-end-wake — one spool for everything the sink saw.
-const SPOOL_PATH = join(STORE_DIR, "agent-spool.jsonl");
+// The spool + its cursors live under ~/.6digit-cordial; agent-spool.ts owns those paths now.
 // (Backplane suppression is by IDENTITY now — see backplane.ts. No repo constant here:
 // a worker sent to fix Victoria is a worker, and Lars steering it must reach the Arbiter.)
 const RECONNECT_MS = 3000;
@@ -64,10 +63,13 @@ const RECONNECT_MS = 3000;
 // agent sink"). The clamp is deliberately not env-tunable — the mechanical backstop that
 // survives any misconfiguration. A burst of Lars typing batches into briefs; no card's
 // CONTENT is ever dropped by a dedup (his words are the payload), only buffered/batched.
+//
+// There is no buffer ceiling: the spool FILE is the queue, so the bound on a pile-up is the
+// staleness horizon plus the seat-claim collapse (agent-spool.ts). These cards need it most
+// — a lars-direct steer is awareness-only by law, so a replayed one cannot even be acted on.
 const SINK_CLOCK_MS = Number.parseInt(process.env.CORDIAL_AGENT_SINK_CLOCK_MS ?? "30000", 10);
 const CLAMP_MIN_SUBMIT_INTERVAL_MS = 10_000;
-const CLAMP_MAX_CARDS_PER_SUBMIT = 12;
-const CLAMP_MAX_PENDING = 200;
+const CLAMP_MAX_CARDS_PER_SUBMIT = spool.RESUME_MAX_CARDS;
 
 // ---------------------------------------------------------------------------
 // The provenance filter + gate — pure, exported for tests.
@@ -155,11 +157,16 @@ function describePromptCard(c: PromptCard): string {
   return `${header}\n    ↳ Lars said — TO THAT SESSION, not to you (awareness only) ⤵\n${c.prompt}`;
 }
 
-/** One submitted brief per clock period — same envelope the turn-end sink uses. */
-export function composePromptBrief(cards: PromptCard[], droppedUnderFlood: number): string {
+/**
+ * One submitted brief per clock period — same envelope the turn-end sink uses, including
+ * the ONE LINE naming what the horizon deleted (never the cards). A zero-card brief that
+ * carries only that line is the seat-claim case working as designed.
+ */
+export function composePromptBrief(cards: PromptCard[], held: string | null): string {
   const lines = cards.map(describePromptCard);
-  const overflow = droppedUnderFlood > 0 ? `\n(+${droppedUnderFlood} older card(s) dropped under flood — full record in ${SPOOL_PATH})` : "";
-  return `SIGNALS — ${cards.length} card(s) on your agent sink (Lars direct steers):\n${lines.join("\n")}${overflow}\n` + `— cordial signals bus (agent sink)`;
+  const body = lines.length ? `\n${lines.join("\n")}` : "";
+  const missed = held ? `\n${held}` : "";
+  return `SIGNALS — ${cards.length} card(s) on your agent sink (Lars direct steers):${body}${missed}\n` + `— cordial signals bus (agent sink)`;
 }
 
 /** `zmx list` prints one `name=<session>\tpid=...` line per live session. */
@@ -218,36 +225,42 @@ async function fireLarsDirectToBus(card: PromptCard): Promise<void> {
 
 export function startLarsDirectWake(): { stop: () => void } {
   const sessions = new Map<string, PromptSessionRecord>();
-  const pending: PromptCard[] = [];
-  let droppedUnderFlood = 0;
+  // No in-memory queue — the spool file is it (agent-spool.ts). `resuming` is the
+  // seat-claim flag: true until the first successful delivery, re-armed by every hold.
+  let resuming = true;
   let lastSubmitAt = 0;
   let submitting = false;
   let lastHoldReason: string | null = null;
 
-  // --- the agent sink (spool-first, clamp, deliver) — the turn-end sink's exact shape ---
+  // --- the agent sink (spool IS the queue; horizon at read time; clamped delivery) ---
   function push(card: PromptCard): void {
     try {
-      mkdirSync(STORE_DIR, { recursive: true });
-      appendFileSync(SPOOL_PATH, JSON.stringify({ name: "lars-direct", ...card, at: Date.now() }) + "\n");
+      // `name` stays on the line: it is what the War Room and every forensic reader of the
+      // spool key on, and what identifies pre-cursor lines to the sink router.
+      spool.append("lars-direct", { name: "lars-direct", ...card });
     } catch (err) {
       console.error(`[lars-direct-wake] agent spool append FAILED for ${card.label}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    pending.push(card);
-    while (pending.length > CLAMP_MAX_PENDING) {
-      pending.shift();
-      droppedUnderFlood++;
     }
   }
 
   function hold(reason: string): void {
+    resuming = true;
     if (lastHoldReason !== reason) {
       lastHoldReason = reason;
-      console.log(`[lars-direct-wake] agent sink holding ${pending.length} card(s) — ${reason}`);
+      console.log(`[lars-direct-wake] agent sink holding — ${reason}`);
     }
   }
 
   async function flush(): Promise<void> {
-    if (submitting || pending.length === 0) return;
+    if (submitting) return;
+    // Read from the FILE first — the horizon deletes stale steers on the way out, and a
+    // seat-claim collapses the rest to the newest few plus one line. A steer that has gone
+    // stale is the emptiest card the sink can carry: it is awareness-only by law, so the
+    // seat could not have acted on it even when it was fresh.
+    const now = Date.now();
+    const drained = spool.take({ sink: "lars-direct", want: CLAMP_MAX_CARDS_PER_SUBMIT, resume: resuming, now });
+    const held = spool.heldSummary(drained, now);
+    if (drained.cards.length === 0 && held == null) return;
     // Resolve the arbiter persona live — the same seam turn-end-wake uses. The old
     // zmx-only read (marker.zmxSession → null under herdr) held every card with
     // "no arbiter marked"; persona-send resolves the ACTIVE transport.
@@ -272,24 +285,23 @@ export function startLarsDirectWake(): { stop: () => void } {
     if (Date.now() - lastSubmitAt < CLAMP_MIN_SUBMIT_INTERVAL_MS) return;
     lastHoldReason = null;
 
-    const batch = pending.splice(0, CLAMP_MAX_CARDS_PER_SUBMIT);
-    const dropped = droppedUnderFlood;
-    droppedUnderFlood = 0;
-    const brief = composePromptBrief(batch, dropped);
+    const batch = drained.cards as unknown as PromptCard[];
+    const brief = composePromptBrief(batch, held);
     submitting = true;
     lastSubmitAt = Date.now();
     try {
       const sent = await personaSend("arbiter", brief);
       if (!sent.ok) {
-        pending.unshift(...batch);
-        droppedUnderFlood += dropped;
+        // Cursor uncommitted → the cards are still on the file and the next tick retries.
         console.error(`[lars-direct-wake] persona-send to arbiter via ${sent.transport} failed: ${sent.error}`);
         return;
       }
-      console.log(`[lars-direct-wake] delivered ${batch.length} card(s) to arbiter via ${sent.transport}${dropped ? ` (+${dropped} dropped under flood)` : ""}`);
+      spool.commitCursor("lars-direct", drained.cursor);
+      resuming = false;
+      console.log(
+        `[lars-direct-wake] delivered ${batch.length} card(s) to arbiter via ${sent.transport}${drained.expired || drained.shed ? ` (+${drained.expired + drained.shed} stale card(s) deleted, not delivered)` : ""}`,
+      );
     } catch (err) {
-      pending.unshift(...batch);
-      droppedUnderFlood += dropped;
       console.error(`[lars-direct-wake] agent sink delivery threw: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       submitting = false;
@@ -372,7 +384,7 @@ export function startLarsDirectWake(): { stop: () => void } {
   connect();
   const timer = setInterval(() => void flush(), Math.max(SINK_CLOCK_MS, CLAMP_MIN_SUBMIT_INTERVAL_MS));
   console.log(
-    `[lars-direct-wake] agent sink live (clock ${SINK_CLOCK_MS}ms, clamp: ≥${CLAMP_MIN_SUBMIT_INTERVAL_MS}ms between submits, ≤${CLAMP_MAX_CARDS_PER_SUBMIT} cards/brief, ≤${CLAMP_MAX_PENDING} buffered)`,
+    `[lars-direct-wake] agent sink live (clock ${SINK_CLOCK_MS}ms, clamp: ≥${CLAMP_MIN_SUBMIT_INTERVAL_MS}ms between submits, ≤${CLAMP_MAX_CARDS_PER_SUBMIT} cards/brief; queue of record is ${spool.SPOOL_PATH}, horizon ${spool.humanAge(spool.HORIZON_MS)})`,
   );
 
   return {

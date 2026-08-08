@@ -19,13 +19,17 @@
 // cordial module. It parallels death-wake's Podium connection (a raw WS to the standalone
 // :7878), and reads the same durable marker + spools to the same ~/.6digit-cordial paths.
 
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { spawn } from "bun";
 import { BACKPLANE_AGENT_WHY, isBackplaneAgentSession } from "./backplane";
 import { readArbiterMarker } from "./arbiter-marker";
 import { discoverZmxDir } from "./zmx-discover";
+// The agent sink's queue of record. The spool FILE holds the cards; this module owns the
+// cursor, the staleness horizon and the seat-claim collapse. See its header for the
+// incident that moved the queue out of memory and onto disk.
+import * as spool from "./agent-spool";
 // NOTE: no inference import here, deliberately. The Arbiter's feed contains NO model output
 // — see trimTailForBrief below for the ruling that removed it.
 // The transport-agnostic delivery seam. The agent sink no longer hardwires zmx-submit —
@@ -59,7 +63,6 @@ const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
 const SIGNALS_URL = process.env.CORDIAL_SIGNALS_URL ?? "http://127.0.0.1:6285";
 const SIGNALS_FIRE_TIMEOUT_MS = Number.parseInt(process.env.CORDIAL_SIGNALS_FIRE_TIMEOUT_MS ?? "2500", 10);
 const STORE_DIR = join(homedir(), ".6digit-cordial");
-const SPOOL_PATH = join(STORE_DIR, "agent-spool.jsonl");
 // Which harnesses have been seen reporting their own turn-ends (see reportingHarnesses).
 const REPORTING_HARNESSES_PATH = join(STORE_DIR, "wake-reporting-harnesses.json");
 
@@ -82,10 +85,13 @@ const RECONNECT_MS = 3000;
 const SINK_CLOCK_MS = Number.parseInt(process.env.CORDIAL_AGENT_SINK_CLOCK_MS ?? "30000", 10);
 // …but the max-rate clamp is a CODE CONSTANT, deliberately not env-tunable: the mechanical
 // backstop that survives any misconfiguration. No matter what the clock says, the sink will
-// never submit more often than this, more cards than this per brief, or buffer more than this.
+// never submit more often than this or more cards than this per brief.
+//
+// There is no buffer ceiling any more because there is no buffer: the spool FILE is the
+// queue (agent-spool.ts), so the equivalent bound is the staleness horizon plus the
+// seat-claim collapse, both applied at read time.
 const CLAMP_MIN_SUBMIT_INTERVAL_MS = 10_000;
-const CLAMP_MAX_CARDS_PER_SUBMIT = 12;
-const CLAMP_MAX_PENDING = 200;
+const CLAMP_MAX_CARDS_PER_SUBMIT = spool.RESUME_MAX_CARDS;
 // Per-session wake de-dup — a session that ends turns rapidly must not spam the Arbiter.
 const WAKE_DEDUP_MS = Number.parseInt(process.env.CORDIAL_TURN_WAKE_DEDUP_MS ?? "120000", 10);
 
@@ -286,11 +292,19 @@ function describeCard(c: Card): string {
   return `${header}${said}`;
 }
 
-/** One submitted brief per clock period: header, one line per card, signature. */
-export function composeBrief(cards: Card[], droppedUnderFlood: number): string {
+/**
+ * One submitted brief per clock period: header, one line per card, signature.
+ *
+ * `held` is the ONE LINE naming what the sink deleted on the way here — a count and the age
+ * of the oldest, never the cards (agent-spool.ts owns the wording). A brief may carry it
+ * with ZERO cards: that is precisely the seat-claim case, where the entire backlog was past
+ * the horizon and the honest report is one sentence rather than three hundred briefs.
+ */
+export function composeBrief(cards: Card[], held: string | null): string {
   const lines = cards.map(describeCard);
-  const overflow = droppedUnderFlood > 0 ? `\n(+${droppedUnderFlood} older card(s) dropped under flood — full record in ${SPOOL_PATH})` : "";
-  return `SIGNALS — ${cards.length} card(s) on your agent sink:\n${lines.join("\n")}${overflow}\n` + `— cordial signals bus (agent sink)`;
+  const body = lines.length ? `\n${lines.join("\n")}` : "";
+  const missed = held ? `\n${held}` : "";
+  return `SIGNALS — ${cards.length} card(s) on your agent sink:${body}${missed}\n` + `— cordial signals bus (agent sink)`;
 }
 
 /** `zmx list` prints one `name=<session>\tpid=...` line per live session. */
@@ -564,48 +578,61 @@ export function startTurnEndWake(): { stop: () => void } {
       console.error(`[turn-end-wake] could not persist reporting harnesses (${err instanceof Error ? err.message : String(err)}) — the next restart will re-learn`);
     }
   }
-  const pending: Card[] = [];
-  let droppedUnderFlood = 0;
+  // The sink has NO in-memory queue. Cards live on the spool file and nowhere else, so
+  // truncating ~/.6digit-cordial/agent-spool.jsonl stops a drain dead — the lever a human
+  // reaches for at 3am is now the lever that works. See agent-spool.ts for the whole story.
+  //
+  // `resuming` is the seat-claim flag: true until the first successful delivery, and set
+  // again by every hold. It survives a failed send on purpose — a send that threw did not
+  // reach the seat, so the next attempt is still the claim.
+  let resuming = true;
   let lastSubmitAt = 0;
   let submitting = false;
   let lastHoldReason: string | null = null;
 
-  // --- the agent sink (spool-first, clamp, deliver) ---
+  // --- the agent sink (spool IS the queue; horizon at read time; clamped delivery) ---
   function push(card: Card): void {
-    // Spool FIRST — the durable record exists even if delivery never happens (arbiter
-    // unmarked, dead, or the flood clamp drops the in-memory copy). A dead/unmarked
-    // Arbiter loses nothing; held briefs retry when it returns.
     try {
-      mkdirSync(STORE_DIR, { recursive: true });
-      appendFileSync(SPOOL_PATH, JSON.stringify({ ...card, at: Date.now() }) + "\n");
+      spool.append("turn-end", card);
     } catch (err) {
       console.error(`[turn-end-wake] agent spool append FAILED for ${card.name}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    pending.push(card);
-    // Memory clamp: a producer flood keeps spooling durably but cannot grow the buffer
-    // without bound. Oldest go first, and the next brief SAYS so.
-    while (pending.length > CLAMP_MAX_PENDING) {
-      pending.shift();
-      droppedUnderFlood++;
     }
   }
 
   function hold(reason: string): void {
+    // A hold means the seat is not there. Whatever piles up during it is a BACKLOG, and the
+    // return is a seat-claim — so re-arm the collapse.
+    resuming = true;
     if (lastHoldReason !== reason) {
       lastHoldReason = reason;
-      console.log(`[turn-end-wake] agent sink holding ${pending.length} card(s) — ${reason}`);
+      console.log(`[turn-end-wake] agent sink holding — ${reason}`);
     }
   }
 
   async function flush(): Promise<void> {
-    if (submitting || pending.length === 0) return;
-    // Resolve the arbiter persona live — the active transport (zmx | acp) and its
+    if (submitting) return;
+    // READ FIRST, and read from the FILE. A drain that finds nothing costs one small
+    // readFileSync and never touches persona resolution or spawns `zmx list`.
+    //
+    // The horizon is applied HERE, at read time: cards past it are deleted on the way out of
+    // the file, never delivered, never archived. On a seat-claim the rest of the backlog is
+    // collapsed to the newest RESUME_MAX_CARDS. Both are reported as ONE line, never as cards.
+    const now = Date.now();
+    const drained = spool.take({ sink: "turn-end", want: CLAMP_MAX_CARDS_PER_SUBMIT, resume: resuming, now });
+    const held = spool.heldSummary(drained, now);
+    if (drained.cards.length === 0 && held == null) {
+      // Nothing to say. Still advance past whatever we stepped over (other sink's lines,
+      // junk) so the next pass doesn't rescan it — but only when the seat could have taken
+      // it, otherwise a hold would silently eat cards it never delivered.
+      return;
+    }
+    // Resolve the arbiter persona live — the active transport (zmx | herdr | acp) and its
     // coordinates re-read every tick, so a re-pointed registry/marker takes effect with
     // no restart. persona-send owns the actual dispatch; here we only gate + hold.
     const r = resolvePersona("arbiter");
     if (r.transport === "zmx") {
-      // zmx: hold when the marked TUI lane is gone (a dead/unmarked arbiter loses nothing —
-      // spooled briefs retry when it returns).
+      // zmx: hold when the marked TUI lane is gone. A seat that blinks out loses nothing
+      // inside the horizon — the cards are still on the file and the next tick retries.
       if (!r.zmxSession) return hold("no arbiter marked");
       let alive: boolean;
       try {
@@ -617,8 +644,9 @@ export function startTurnEndWake(): { stop: () => void } {
     } else if (r.transport === "herdr") {
       // herdr: hold when the marked pane is gone. Deliverability itself (is the pane in
       // `herdr agent list`?) is persona-send's job — its deliverHerdr validates against the
-      // API's own inventory and fails loud if the marker is stale, which puts the cards back
-      // on the buffer for the next tick. Here we only gate on the coordinate existing.
+      // API's own inventory and fails loud if the marker is stale, which leaves the cursor
+      // uncommitted so the cards are still on the file for the next tick. Here we only gate
+      // on the coordinate existing.
       if (!r.herdrPane) return hold("no herdr pane marked");
     } else {
       // acp: hold when the persona has no hub coordinates…
@@ -635,10 +663,8 @@ export function startTurnEndWake(): { stop: () => void } {
     if (Date.now() - lastSubmitAt < CLAMP_MIN_SUBMIT_INTERVAL_MS) return;
     lastHoldReason = null;
 
-    const batch = pending.splice(0, CLAMP_MAX_CARDS_PER_SUBMIT);
-    const dropped = droppedUnderFlood;
-    droppedUnderFlood = 0;
-    const brief = composeBrief(batch, dropped);
+    const batch = drained.cards as Card[];
+    const brief = composeBrief(batch, held);
     submitting = true;
     lastSubmitAt = Date.now();
     try {
@@ -647,17 +673,18 @@ export function startTurnEndWake(): { stop: () => void } {
       // under acp it lands the brief as a war-room-sourced prompt on the Convex hub.
       const sent = await personaSend("arbiter", brief);
       if (!sent.ok) {
-        // Delivery failed — cards go BACK on the front of the buffer (standing state, not
-        // evaporating asks) and the next tick retries.
-        pending.unshift(...batch);
-        droppedUnderFlood += dropped;
+        // Delivery failed. The cursor is NOT committed, so the cards are still on the file
+        // (standing state, not evaporating asks) and the next tick retries them.
         console.error(`[turn-end-wake] persona-send to arbiter via ${sent.transport} failed: ${sent.error}`);
         return;
       }
-      console.log(`[turn-end-wake] delivered ${batch.length} card(s) to arbiter via ${sent.transport}${dropped ? ` (+${dropped} dropped under flood)` : ""}`);
+      // Delivered — only now does the queue actually move.
+      spool.commitCursor("turn-end", drained.cursor);
+      resuming = false;
+      console.log(
+        `[turn-end-wake] delivered ${batch.length} card(s) to arbiter via ${sent.transport}${drained.expired || drained.shed ? ` (+${drained.expired + drained.shed} stale card(s) deleted, not delivered)` : ""}`,
+      );
     } catch (err) {
-      pending.unshift(...batch);
-      droppedUnderFlood += dropped;
       console.error(`[turn-end-wake] agent sink delivery threw: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       submitting = false;
@@ -1008,9 +1035,17 @@ export function startTurnEndWake(): { stop: () => void } {
   console.log(`[turn-end-wake] journal-quiet scanner armed (working→quiet ${QUIET_MS}ms)`);
 
   connect();
-  const timer = setInterval(() => void flush(), Math.max(SINK_CLOCK_MS, CLAMP_MIN_SUBMIT_INTERVAL_MS));
+  const timer = setInterval(() => {
+    void flush();
+    // Housekeeping, NOT part of delivery: keep the file a horizon-wide window rather than an
+    // archive. It has to ride the clock, not a successful send — the case where the spool is
+    // fat is exactly the case where nothing is being delivered, so hanging compaction off a
+    // delivery leaves the biggest files alone forever. No-ops (one stat) unless the spool is
+    // over the threshold AND every sink is caught up.
+    spool.compact();
+  }, Math.max(SINK_CLOCK_MS, CLAMP_MIN_SUBMIT_INTERVAL_MS));
   console.log(
-    `[turn-end-wake] agent sink live (clock ${SINK_CLOCK_MS}ms, clamp: ≥${CLAMP_MIN_SUBMIT_INTERVAL_MS}ms between submits, ≤${CLAMP_MAX_CARDS_PER_SUBMIT} cards/brief, ≤${CLAMP_MAX_PENDING} buffered)`,
+    `[turn-end-wake] agent sink live (clock ${SINK_CLOCK_MS}ms, clamp: ≥${CLAMP_MIN_SUBMIT_INTERVAL_MS}ms between submits, ≤${CLAMP_MAX_CARDS_PER_SUBMIT} cards/brief; queue of record is ${spool.SPOOL_PATH}, horizon ${spool.humanAge(spool.HORIZON_MS)})`,
   );
 
   return {

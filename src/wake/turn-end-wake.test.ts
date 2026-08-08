@@ -5,30 +5,40 @@ const card = (name: string, value?: number | string): Card => ({ name, kind: "me
 
 describe("agent sink brief", () => {
   test("one line per card, signed", () => {
-    const brief = composeBrief([card("commit_spike", 3), card("regime-change", "hard-detour")], 0);
+    const brief = composeBrief([card("commit_spike", 3), card("regime-change", "hard-detour")], null);
     expect(brief).toContain("SIGNALS — 2 card(s) on your agent sink:");
     expect(brief).toContain("⚡ commit_spike = 3 (measured)");
     expect(brief).toContain("⚡ regime-change = hard-detour (measured)");
     expect(brief).toContain("— cordial signals bus (agent sink)");
-    expect(brief).not.toContain("dropped under flood");
+    expect(brief).not.toContain("held while the seat was empty");
   });
 
-  test("flood drops are named in the brief, never silent", () => {
-    const brief = composeBrief([card("survivor")], 42);
-    expect(brief).toContain("+42 older card(s) dropped under flood");
+  test("what the horizon deleted is named in ONE line, never as cards", () => {
+    const brief = composeBrief([card("survivor")], "(4076 card(s) held while the seat was empty, oldest 23d ago — deleted, not archived. The durable record is git, prose and Podium.)");
+    expect(brief).toContain("4076 card(s) held while the seat was empty, oldest 23d ago");
+    expect(brief).toContain("⚡ survivor");
+  });
+
+  test("a seat-claim brief can be ZERO cards and the one line — that is the whole point", () => {
+    const brief = composeBrief([], "(4076 card(s) held while the seat was empty, oldest 23d ago — deleted, not archived. The durable record is git, prose and Podium.)");
+    expect(brief).toContain("SIGNALS — 0 card(s) on your agent sink:");
+    expect(brief).toContain("4076 card(s) held while the seat was empty");
+    expect(brief).not.toContain("⚡");
+    // One line of body. A brief that reported the cards would run to hundreds.
+    expect(brief.split("\n")).toHaveLength(3);
   });
 
   test("card carries the compact identity tail: zmx lane (primary) + harness session id", () => {
     const brief = composeBrief(
       [{ name: "session-turn-end", kind: "measured", value: "koru", zmxSession: "supa-e0ada9e2", harnessSessionId: "3a46f24f-1111-2222-3333-444455556666" }],
-      0,
+      null,
     );
     expect(brief).toContain("· zmx:supa-e0ada9e2");
     expect(brief).toContain("· sid:3a46f24f-1111-2222-3333-444455556666");
   });
 
   test("a card with no session identity omits the tail entirely (no dangling separators)", () => {
-    const brief = composeBrief([card("commit_spike", 3)], 0);
+    const brief = composeBrief([card("commit_spike", 3)], null);
     expect(brief).not.toContain("zmx:");
     expect(brief).not.toContain("sid:");
   });
@@ -39,7 +49,7 @@ describe("enriched card — last assistant message rides below the header", () =
     const msg = "All five war-room branches are clean, each exactly +1/-0.\n\nQuestion: should I merge them now, or wait for review?";
     const brief = composeBrief(
       [{ name: "session-turn-end", kind: "measured", value: "koru", zmxSession: "supa-e0ada9e2", harnessSessionId: "abc", lastMessage: msg }],
-      0,
+      null,
     );
     // Header still present…
     expect(brief).toContain("⚡ session-turn-end = koru (measured)");
@@ -55,7 +65,7 @@ describe("enriched card — last assistant message rides below the header", () =
   test("fallback-no-tail: a card without lastMessage renders cleanly, no marker", () => {
     const brief = composeBrief(
       [{ name: "session-turn-end", kind: "measured", value: "koru", zmxSession: "supa-e0ada9e2", harnessSessionId: "abc" }],
-      0,
+      null,
     );
     expect(brief).toContain("⚡ session-turn-end = koru (measured)");
     expect(brief).not.toContain("↳ last message");
@@ -76,7 +86,7 @@ describe("enriched card — last assistant message rides below the header", () =
           lastMessageCutChars: 14231,
         },
       ],
-      0,
+      null,
     );
     expect(brief).toContain("(verbatim, trimmed — 14231 chars cut");
     expect(brief).toContain("full tail: prose session 3a46f24f-1111-2222-3333-444455556666");
@@ -87,7 +97,7 @@ describe("enriched card — last assistant message rides below the header", () =
     // The regression that started this: a literal PONG must arrive as PONG.
     const brief = composeBrief(
       [{ name: "session-turn-end", kind: "measured", value: "koru", harnessSessionId: "abc", lastMessage: "PONG" }],
-      0,
+      null,
     );
     expect(brief).toContain("↳ last message (verbatim) ⤵\nPONG");
     expect(brief).not.toContain("keepalive");
@@ -449,7 +459,7 @@ describe("card origin — a card says which path produced it", () => {
   test("a hook-fired card carries no inference marker", () => {
     const brief = composeBrief(
       [{ name: "session-turn-end", kind: "measured", value: "koru", source: "turn-end-monitor", harnessSessionId: "abc", origin: "hook" }],
-      0,
+      null,
     );
     expect(brief).not.toContain("inferred");
   });
@@ -459,7 +469,7 @@ describe("card origin — a card says which path produced it", () => {
     // archaeology plus a source read. The card now answers for itself.
     const brief = composeBrief(
       [{ name: "session-turn-end", kind: "measured", value: "opencode-thing", source: "turn-end-monitor", harnessSessionId: "ses_x", origin: "journal-quiet" }],
-      0,
+      null,
     );
     expect(brief).toContain("· inferred (journal-quiet, no hook)");
   });
