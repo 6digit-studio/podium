@@ -14,11 +14,11 @@
 //     matter what the launcher is doing.
 //
 // It starts THREE organs against the same Podium /events stream:
-//   - startTurnEndWake    — worker turn-ends → gated → durable-spooled agent sink → zmx-submit
+//   - startTurnEndWake    — worker turn-ends → gated → durable-spooled agent sink → persona-send
 //   - startDeathWake      — crashed/hung sessions → wake the Arbiter
 //   - startLarsDirectWake — Lars's direct (UNMARKED) prompts to workers → provenance-
 //                           filtered → the same spool-first clamped agent sink
-// All read the durable marker live and deliver via the zmx-submit wrapper.
+// All resolve the seat live and deliver through persona-send, the transport-agnostic seam.
 
 import { startDeathWake } from "./death-wake";
 import { startLarsDirectWake } from "./lars-direct-wake";

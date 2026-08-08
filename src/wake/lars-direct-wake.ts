@@ -66,7 +66,7 @@ const CLAMP_MAX_CARDS_PER_SUBMIT = spool.RESUME_MAX_CARDS;
 
 /**
  * Is this prompt LARS TALKING DIRECTLY to the session? True iff UNMARKED: a leading
- * 📨 is a fleet-routed delivery (zmx-submit: cues, briefs, wakes) and 🎙 is voice —
+ * 📨 is a fleet-routed delivery (persona-send: cues, briefs, wakes) and 🎙 is voice —
  * neither is Lars-at-this-worker. Identical to readLarsVerbatim's filter (cordial).
  */
 export function isLarsDirect(prompt: string): boolean {
@@ -197,7 +197,7 @@ async function fireLarsDirectToBus(card: PromptCard): Promise<void> {
 
 // ---------------------------------------------------------------------------
 // startLarsDirectWake — the whole organ: Podium WS (sessions map + prompt events),
-// the provenance gate, the durable-spooled agent sink, the clamped zmx-submit delivery.
+// the provenance gate, the durable-spooled agent sink, the clamped persona-send delivery.
 // ---------------------------------------------------------------------------
 
 export function startLarsDirectWake(): { stop: () => void } {

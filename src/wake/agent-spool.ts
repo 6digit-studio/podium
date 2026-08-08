@@ -59,7 +59,7 @@ const SINKS: SinkId[] = ["turn-end", "lars-direct"];
 //   - A card is a POINTER at a live session ("go look at this now"), not a record. Its
 //     entire value decays with the session's liveness.
 //   - It has to cover every legitimate blink of the seat with room to spare. A wake-service
-//     restart is seconds; a herdr/zmx re-mark is under a minute; a seat handover between
+//     restart is seconds; a re-mark is under a minute; a seat handover between
 //     Arbiters is minutes. Four hours is orders of magnitude of headroom, so the property
 //     everyone actually wants — "a seat that blinks out loses nothing" — is untouched.
 //   - It is shorter than a sleep cycle, so an overnight or multi-day gap ALWAYS collapses to

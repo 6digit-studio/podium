@@ -3,7 +3,7 @@
 // Podium (always-up, launchd) detects a session that crashed or hung — one that was
 // beating (PostToolUse heartbeats) and went silent WITHOUT a clean Stop — and emits
 // `{ kind: "transition", event: "dead" }` on its /events stream. This module turns that
-// into an Arbiter wake: read the durable marker, zmx-submit into the marked session.
+// into an Arbiter wake: resolve the seat, deliver into it through persona-send.
 //
 // It lives in the STANDALONE WAKE SERVICE (com.6digit.wake), sibling to Podium — NOT in
 // the cordial supervisor, and never in narrate. The motivating silent death is narrate
@@ -17,7 +17,7 @@ import { readArbiterMarker } from "./arbiter-marker";
 import { lastPlannedExit } from "./planned-exit";
 
 const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
-// The zmx-submit wrapper (self-discovers ZMX_DIR in bash, so a launchd child works).
+// The delivery seam (transport-agnostic; a launchd child needs no surface env).
 const RECONNECT_MS = 3000;
 const WAKE_DEDUP_MS = 300_000; // don't re-wake for the same dead session within 5 min
 // A recycle stamps the planned-exit ledger immediately before killing its TUI, but the

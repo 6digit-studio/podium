@@ -1,7 +1,7 @@
 // planned-exit.ts — the "this session died ON PURPOSE" ledger, read side.
 //
 // The Arbiter's ./recycle baton-pass works by KILLING its own claude TUI so a fresh one
-// can rise in the same zmx tab. A killed TUI fires no clean Stop hook, so from Podium's
+// can rise in the same terminal tab. A killed TUI fires no clean Stop hook, so from Podium's
 // vantage it looks identical to a crash: it was beating, then went silent. death-wake
 // would (wrongly) wake the successor with "⚠️ SESSION DIED … crashed or hung".
 //

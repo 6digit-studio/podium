@@ -1,13 +1,18 @@
 // arbiter-marker.ts — the durable "who is the Arbiter" marker, read side.
 //
-// ~/.6digit-cordial/arbiter.json {zmxSession, claudeSessionId, since} is the durable
-// source of truth for WHICH zmx session is the Arbiter and WHAT its Claude session id
-// is (the loop-guard identity). Podium's per-process role override dies with a process;
-// this file survives everything, and every wake organ in the governor (death-wake,
-// turn-end-wake) reads it live each time it needs to deliver.
+// ~/.6digit-cordial/arbiter.json {transport, herdrPane, <harness>SessionId, since} is the
+// durable source of truth for WHERE the Arbiter is sitting and WHICH session it is (the
+// loop-guard identity). Podium's per-process role override dies with a process; this file
+// survives everything, and the wake organs read it live each time they need to deliver.
 //
-// The WRITE side lives in cordial (mark-self / arbiter.ts markArbiter) — the governor
-// only ever READS the marker.
+// The WRITE side is `mark-self` in 6digit-arbiter — its ONLY writer. Everything here is
+// read-only.
+//
+// The `zmxSession` field is gone (2026-08-08). mark-self stopped writing it when zmx was
+// removed, and a reader that still accepted it would keep alive the exact shape that broke
+// this file's siblings twice: keying on one address field and reading its absence as "no
+// seat". The address is `herdrPane`; the identity is whichever *SessionId the active
+// harness stamped (SEAT-CONTRACT §1.4).
 
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -17,9 +22,7 @@ import { join } from "node:path";
 export const MARKER_PATH = process.env.ARBITER_MARKER ?? join(homedir(), ".6digit-cordial", "arbiter.json");
 
 export type ArbiterMarker = {
-  /** zmx session name (a supacode surface: `supa-<surfaceID>`) — null under herdr. */
-  zmxSession: string | null;
-  /** The Arbiter's herdr pane (e.g. `wC:p2`) when the seat rides herdr — the primary regime. */
+  /** The Arbiter's herdr pane (e.g. `wC:p2`) — the seat's address. */
   herdrPane?: string;
   /**
    * The Arbiter's Claude session id (from $CLAUDE_CODE_SESSION_ID at mark time), or
@@ -43,12 +46,11 @@ export type ArbiterMarker = {
 export function readArbiterMarker(path = MARKER_PATH): ArbiterMarker | null {
   try {
     const m = JSON.parse(readFileSync(path, "utf8")) as Partial<ArbiterMarker>;
-    // Under herdr the marker has no zmxSession (it is null, not omitted) but still
-    // names the seat — an absent address is NOT an absent marker. Accept herdrPane
-    // as the herdr seat's address so the reader works across both regimes.
-    if (typeof m.zmxSession !== "string" && typeof m.herdrPane !== "string") return null;
+    // A marker that names no pane names no seat. Note this is an ADDRESS test, not an
+    // identity test: a marker with a pane and no session id parses fine here and is
+    // refused later, at delivery, where the loop-guard consequence lives.
+    if (typeof m.herdrPane !== "string") return null;
     return {
-      zmxSession: typeof m.zmxSession === "string" && m.zmxSession.length > 0 ? m.zmxSession : null,
       herdrPane: typeof m.herdrPane === "string" && m.herdrPane.length > 0 ? m.herdrPane : undefined,
       claudeSessionId: typeof m.claudeSessionId === "string" && m.claudeSessionId.length > 0 ? m.claudeSessionId : null,
       piSessionId: typeof m.piSessionId === "string" && m.piSessionId.length > 0 ? m.piSessionId : null,

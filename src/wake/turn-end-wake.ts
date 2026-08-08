@@ -82,7 +82,7 @@ const CLAMP_MAX_CARDS_PER_SUBMIT = spool.RESUME_MAX_CARDS;
 const WAKE_DEDUP_MS = Number.parseInt(process.env.CORDIAL_TURN_WAKE_DEDUP_MS ?? "120000", 10);
 
 // The prose CLI reads the last assistant message off the session journal for us — we do NOT
-// reinvent journal parsing (bare `prose`, resolved on PATH exactly like `zmx`; overridable).
+// reinvent journal parsing (bare `prose`, resolved on PATH; overridable).
 const PROSE_BIN = process.env.CORDIAL_PROSE_BIN ?? "prose";
 // A hung prose must never wedge the wake service; a slow read just means no tail this card.
 const PROSE_READ_TIMEOUT_MS = Number.parseInt(process.env.CORDIAL_PROSE_READ_TIMEOUT_MS ?? "8000", 10);
@@ -212,7 +212,7 @@ export type Card = {
   /**
    * The subject session's LAST ASSISTANT MESSAGE — the peek at WHAT was said so the Arbiter
    * can classify the turn (done vs a prose question vs blocked) WITHOUT a separate
-   * zmx-history/journal read. VERBATIM by default: at or below the verbatim threshold these
+   * scrollback/journal read. VERBATIM by default: at or below the verbatim threshold these
    * are the worker's exact words and no LLM ever saw them. Omitted entirely when the journal
    * isn't written yet. The full raw message always stays reachable via `prose session <id>`.
    */
@@ -242,8 +242,8 @@ export type Card = {
 /**
  * A COMPACT identity tail welded to the card line: `· zmx:<lane> · sid:<harnessSessionId>`.
  * The lane is the primary, normalized key; the harness id points at the actual work. This
- * is what makes digging into a signal one lookup: card's zmx → Podium record →
- * harnessSessionId → `prose session <id>` + `zmx history/zmx-submit <lane>`. Omitted
+ * is what makes digging into a signal one lookup: card's lane → Podium record →
+ * harnessSessionId → `prose session <id>`. Omitted
  * entirely when neither is known (a card about an unresolved session).
  */
 function identityTail(c: Card): string {
@@ -590,7 +590,7 @@ export function startTurnEndWake(): { stop: () => void } {
   async function flush(): Promise<void> {
     if (submitting) return;
     // READ FIRST, and read from the FILE. A drain that finds nothing costs one small
-    // readFileSync and never touches persona resolution or spawns `zmx list`.
+    // readFileSync and never touches persona resolution or probes a surface.
     //
     // The horizon is applied HERE, at read time: cards past it are deleted on the way out of
     // the file, never delivered, never archived. On a seat-claim the rest of the backlog is
@@ -666,7 +666,7 @@ export function startTurnEndWake(): { stop: () => void } {
     if (t.event !== "stop") return;
     const session = sessions.get(t.sessionId);
     const marker = readArbiterMarker();
-    const arbiterClaudeId = marker?.claudeSessionId ?? null; // live loop-guard identity (zmx)
+    const arbiterClaudeId = marker?.claudeSessionId ?? null; // live loop-guard identity
     // pi-harness loop-guard identity: a pi Arbiter has no claudeSessionId — the marker
     // carries piSessionId instead (same Podium sessionId, different harness env). The
     // guard matches whichever the seat actually runs under.
