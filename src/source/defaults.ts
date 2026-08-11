@@ -21,6 +21,8 @@ export interface DefaultSourcesOptions {
   opencodeDbPath?: string;
   /** Override pi's sessions dir. Default ~/.pi/agent/sessions. */
   piSessionsDir?: string;
+  /** Override omp's sessions dir. Default ~/.omp/agent/sessions. */
+  ompSessionsDir?: string;
 }
 
 /** A mounted source plus the harness it serves — lets callers label banners and
@@ -39,11 +41,17 @@ export function defaultPiSessionsDir(): string {
   return join(homedir(), ".pi", "agent", "sessions");
 }
 
+// omp is pi's descendant: same JSONL session format, its own root. Hence the
+// same PiSessionSource below, only re-rooted and re-tagged.
+export function defaultOmpSessionsDir(): string {
+  return join(homedir(), ".omp", "agent", "sessions");
+}
+
 /**
  * Assemble the default session sources. Claude Code and Cursor are always
- * mounted; OpenCode is mounted only when its DB exists on disk, and pi only when
- * its sessions dir exists (a missing one is a no-op, not an error). Returned
- * freshest-config-first; order is not load-bearing.
+ * mounted; OpenCode is mounted only when its DB exists on disk, and pi and omp
+ * only when their own sessions dirs exist (a missing one is a no-op, not an
+ * error). Returned freshest-config-first; order is not load-bearing.
  */
 export function defaultSessionSources(options: DefaultSourcesOptions = {}): MountedSource[] {
   const backfillHours = options.backfillHours ?? 48;
@@ -78,6 +86,15 @@ export function defaultSessionSources(options: DefaultSourcesOptions = {}): Moun
       harness: "pi",
       label: "pi",
       source: new PiSessionSource({ sessionsDir: piSessionsDir, backfillHours }),
+    });
+  }
+
+  const ompSessionsDir = options.ompSessionsDir ?? defaultOmpSessionsDir();
+  if (existsSync(ompSessionsDir)) {
+    mounted.push({
+      harness: "omp",
+      label: "OMP",
+      source: new PiSessionSource({ sessionsDir: ompSessionsDir, harness: "omp", backfillHours }),
     });
   }
 

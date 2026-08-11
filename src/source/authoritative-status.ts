@@ -143,14 +143,14 @@ export class AuthoritativeStatusSource implements SessionSource {
       // (re-)arm death detection — the first beat after a stop means a fresh turn
       // started — un-flag any prior death (resurrected), drop a stale stop override (it
       // resumed), and clear tool-in-flight (this is the matching completion for whatever
-      // tool-start preceded it). No snapshot re-emit: liveness isn't a status flip — the
-      // journal already derives "working".
+      // tool-start preceded it).
       this.beats.set(sessionId, ts);
       this.armed.add(sessionId);
       this.deadFlagged.delete(sessionId);
       this.toolInFlight.delete(sessionId);
       const stop = this.stops.get(sessionId);
       if (stop != null && ts > stop) this.stops.delete(sessionId);
+      this.emitTransition(transition);
       return;
     }
     if (event === "tool-start") {
@@ -160,9 +160,36 @@ export class AuthoritativeStatusSource implements SessionSource {
       // itself arm/disarm or touch `beats`; a session with no beat yet this turn stays
       // exactly as armed/disarmed as it was (see header note on the residual this leaves).
       this.toolInFlight.add(sessionId);
+      this.emitTransition(transition);
       return;
     }
     // "dead" is never ingested — ignore defensively.
+  }
+
+  /**
+   * Relay a transition to subscribers WITHOUT re-emitting a sessions snapshot.
+   *
+   * EMIT EVERYTHING, IGNORE AT THE CONSUMER (Lars 2026-08-02). Until now `beat` and
+   * `tool-start` died here: the state machine consumed them and no subscriber ever saw
+   * one. That made this class the one place in the chain that exercised judgment about
+   * what downstream deserves — and the judgment was wrong, because the consumers were
+   * all written expecting the firehose and filtering it themselves:
+   *   - Court's docket already refuses them explicitly (`podium-inlet.ts:94`,
+   *     `{ kind: "ignored", why: "heartbeat" }`) and its parser drops any event outside
+   *     stop/beat/dead, so `tool-start` never even lands there.
+   *   - Court's ROOM has a live `beat → "X is working"` branch (`room/serve.ts:340`) that
+   *     was unreachable dead code for as long as this swallow stood.
+   *   - Both wakes gate hard on their own event (`turn-end-wake.ts:667` stop only,
+   *     `death-wake.ts:116` dead only), so neither can be woken by liveness.
+   * The wire already carried a per-tool-call `kind:"tool"` firehose, so this is the
+   * producer becoming consistent with itself, not a new class of volume.
+   *
+   * NO SNAPSHOT with these two: liveness is not a status flip — the journal projection
+   * already derives "working" — and a snapshot per beat would be the actually-expensive
+   * frame (every session, every heartbeat).
+   */
+  private emitTransition(transition: SessionTransition): void {
+    for (const listener of this.listeners) listener({ kind: "transition", transition });
   }
 
   /** Detect sessions that were beating and went silent without a clean stop. */

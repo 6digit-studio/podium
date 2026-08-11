@@ -30,6 +30,7 @@ export {
   defaultSessionSources,
   defaultOpencodeDbPath,
   defaultPiSessionsDir,
+  defaultOmpSessionsDir,
   type DefaultSourcesOptions,
   type MountedSource,
 } from "./source/defaults.ts";

@@ -243,6 +243,41 @@ describe("POST /prompts", () => {
     expect((await post({ sessionId: "s-a" })).status).toBe(400);
     expect((await post({ sessionId: "s-a", prompt: "hi", ts: "not-a-clock" })).status).toBe(200);
   });
+
+  test("relays an ATTESTED source (human/programmatic) and drops a junk one", async () => {
+    start();
+    const ws = new WebSocket(`${base.replace(/^http/, "ws")}/events?token=${TOKEN}`);
+    const received: SourceEventLike[] = [];
+    const got = (n: number) =>
+      new Promise<void>((resolve, reject) => {
+        const check = () => (received.length >= n ? resolve() : setTimeout(check, 5));
+        check();
+        setTimeout(() => reject(new Error("ws timeout")), 1000);
+      });
+    ws.addEventListener("message", (e) => received.push(JSON.parse(String((e as MessageEvent).data))));
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve());
+      ws.addEventListener("error", () => reject(new Error("ws open error")));
+    });
+    await got(1); // snapshot-on-connect
+
+    const post = (body: unknown) =>
+      authed("/prompts", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    // programmatic — the bettermaker/`herdr agent prompt` shape that must never read as Lars
+    expect((await post({ sessionId: "s-b", prompt: "/bettermaker", source: "programmatic" })).status).toBe(200);
+    // human — keyboard stream
+    expect((await post({ sessionId: "s-c", prompt: "please fix the parser", source: "human" })).status).toBe(200);
+    // junk source is DROPPED (absent) — the reader must never read a junk value as a person
+    expect((await post({ sessionId: "s-d", prompt: "hi", source: "definitely-lars" })).status).toBe(200);
+    await got(4);
+    expect(received[1]).toMatchObject({ kind: "prompt", prompt: { sessionId: "s-b", prompt: "/bettermaker", source: "programmatic" } });
+    expect(received[2]).toMatchObject({ kind: "prompt", prompt: { sessionId: "s-c", prompt: "please fix the parser", source: "human" } });
+    // junk source = the key is STRIPPED entirely, so no reader can mistake it for an attestation
+    expect(received[3]).toMatchObject({ kind: "prompt", prompt: { sessionId: "s-d", prompt: "hi" } });
+    const prompt3 = (received[3] as { prompt?: Record<string, unknown> }).prompt ?? {};
+    expect("source" in prompt3).toBe(false);
+    ws.close();
+  });
 });
 
 interface SourceEventLike {

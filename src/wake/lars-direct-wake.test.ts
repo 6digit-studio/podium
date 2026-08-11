@@ -1,10 +1,21 @@
 import { describe, expect, test } from "bun:test";
-import { composePromptBrief, isHarnessInjected, isLarsDirect, shouldSurfacePrompt, type PromptCard, type PromptEvent } from "./lars-direct-wake";
+import {
+  composePromptBrief,
+  isHarnessInjected,
+  isLarsDirect,
+  isPromptReplay,
+  shouldSurfacePrompt,
+  type PromptCard,
+  type PromptEvent,
+} from "./lars-direct-wake";
 
 const event = (overrides: Partial<PromptEvent> = {}): PromptEvent => ({
   sessionId: "worker-1",
   prompt: "please fix the parser first",
   ts: 1000,
+  // The 2026-08-11 contract: a prompt may only be called Lars's with an ATTESTED
+  // human source — hooks now POST it; tests default to the attested interactive case.
+  source: "human",
   cwd: "/Users/larsde/src/koru",
   ...overrides,
 });
@@ -53,9 +64,9 @@ describe("the genuineness filter — harness-injected user turns are nobody talk
     expect(isHarnessInjected("look at this <task-notification> we mis-surfaced")).toBe(false); // mid-prompt mention
   });
 
-  test("the gate skips a harness-injected turn even though it is unmarked", () => {
+  test("the gate skips a harness-injected turn even though the hook attested a human submit", () => {
     const session = { sessionId: "worker-1", cwd: "/Users/larsde/src/koru", title: "koru", zmxSession: "supa-worker" };
-    const { surface, why } = shouldSurfacePrompt(event({ prompt: taskNotification }), session, null);
+    const { surface, why } = shouldSurfacePrompt(event({ prompt: taskNotification, source: "human" }), session, null);
     expect(surface).toBe(false);
     expect(why).toContain("harness-injected");
   });
@@ -64,7 +75,7 @@ describe("the genuineness filter — harness-injected user turns are nobody talk
 describe("shouldSurfacePrompt — gate", () => {
   const session = { sessionId: "worker-1", cwd: "/Users/larsde/src/koru", title: "koru", zmxSession: "supa-worker" };
 
-  test("surfaces an unmarked worker prompt", () => {
+  test("surfaces an attested-human unmarked worker prompt", () => {
     const { surface, why } = shouldSurfacePrompt(event(), session, "arbiter-claude-id");
     expect(surface).toBe(true);
     expect(why).toContain("Lars direct");
@@ -114,6 +125,74 @@ describe("shouldSurfacePrompt — gate", () => {
   test("an UNKNOWN session still surfaces — the hook carries cwd in-band", () => {
     const { surface } = shouldSurfacePrompt(event(), undefined, "arbiter-claude-id");
     expect(surface).toBe(true);
+  });
+});
+
+describe("the attribution gate — WHO typed is the evidence (2026-08-11)", () => {
+  const session = { sessionId: "worker-1", cwd: "/Users/larsde/src/koru", title: "koru", zmxSession: "supa-worker" };
+
+  test("THE DEFECT: a programmatic paste NEVER surfaces as Lars — even unmarked", () => {
+    // The bettermaker loop: `herdr agent prompt` typed /bettermaker into a fresh pane;
+    // the monitor surfaced it as "⚡ lars-direct … — Lars → session", and two sessions
+    // ran real uncommissioned work under a false 'Lars said' label.
+    const { surface, why } = shouldSurfacePrompt(event({ prompt: "/bettermaker", source: "programmatic" }), session, null);
+    expect(surface).toBe(false);
+    expect(why).toContain("programmatic");
+  });
+
+  test("a programmatic paste stays silent even when it carries a Lars-style marker", () => {
+    // Attribution beats the marker filter: this was NOT typed by a human, so no reading
+    // of its text may turn it into Lars's voice.
+    expect(shouldSurfacePrompt(event({ source: "programmatic" }), session, null).surface).toBe(false);
+    expect(shouldSurfacePrompt(event({ prompt: "📨 routed", source: "programmatic" }), session, null).surface).toBe(false);
+    expect(shouldSurfacePrompt(event({ prompt: "🎙 voice", source: "programmatic" }), session, null).surface).toBe(false);
+  });
+
+  test("an UNATTESTED prompt never surfaces — no evidence of who typed is not Lars", () => {
+    // The old law ("unmarked ⇒ Lars") with no source field is exactly the defect. A
+    // hook that could not certify who submitted must not assert his voice either.
+    const { surface, why } = shouldSurfacePrompt(event({ source: undefined }), session, null);
+    expect(surface).toBe(false);
+    expect(why).toContain("unattested");
+  });
+
+  test("an attested-human, marked prompt is still fleet-routed, not Lars", () => {
+    // A fleet-routed cue pasted by hand carries its sentinel: the marker is the address.
+    expect(shouldSurfacePrompt(event({ prompt: "📨 routed", source: "human" }), session, null).surface).toBe(false);
+    expect(shouldSurfacePrompt(event({ prompt: "🎙 voice", source: "human" }), session, null).surface).toBe(false);
+  });
+
+  test("an attested-human unmarked prompt surfaces (the whole point of the lane)", () => {
+    expect(shouldSurfacePrompt(event({ source: "human" }), session, null).surface).toBe(true);
+  });
+
+  test("the loop and backplane guards still hold under the new contract", () => {
+    expect(shouldSurfacePrompt(event({ sessionId: "arbiter-claude-id", source: "human" }), undefined, "arbiter-claude-id").surface).toBe(false);
+    expect(shouldSurfacePrompt(event({ sessionId: "cordial-victoria-2026-08-03T05-38-03-699Z", source: "human" }), undefined, null).surface).toBe(false);
+  });
+});
+
+describe("the replay guard — an identical re-submission is a machine re-fire, not a second steer", () => {
+  const recent = new Map<string, { text: string; ts: number }>();
+
+  test("a fresh steer is recorded and not a replay", () => {
+    expect(isPromptReplay(recent, event({ prompt: "fix the parser", ts: 1000 }), 1000)).toBe(false);
+  });
+
+  test("the same prompt to the same session inside the window IS a replay", () => {
+    expect(isPromptReplay(recent, event({ prompt: "fix the parser", ts: 5000 }), 5000)).toBe(true);
+  });
+
+  test("a DIFFERENT prompt is not a replay", () => {
+    expect(isPromptReplay(recent, event({ prompt: "now fix the tests", ts: 6000 }), 6000)).toBe(false);
+  });
+
+  test("an identical prompt to a DIFFERENT session is not a replay", () => {
+    expect(isPromptReplay(recent, event({ sessionId: "worker-2", prompt: "fix the parser", ts: 6001 }), 6001)).toBe(false);
+  });
+
+  test("the window expires — the same prompt later is a NEW steer", () => {
+    expect(isPromptReplay(recent, event({ prompt: "fix the parser", ts: 1000 + 31_000 }), 1000 + 31_000)).toBe(false);
   });
 });
 

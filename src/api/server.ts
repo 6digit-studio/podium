@@ -412,12 +412,13 @@ export class PodiumServer {
       return error(400, "body must be JSON");
     }
     if (body == null || typeof body !== "object") return error(400, "body must be an object");
-    const { sessionId, prompt, ts, cwd, zmxSession } = body as {
+    const { sessionId, prompt, ts, cwd, zmxSession, source } = body as {
       sessionId?: unknown;
       prompt?: unknown;
       ts?: unknown;
       cwd?: unknown;
       zmxSession?: unknown;
+      source?: unknown;
     };
     if (typeof sessionId !== "string" || sessionId === "") return error(400, "sessionId (non-empty string) is required");
     if (typeof prompt !== "string" || prompt === "") return error(400, "prompt (non-empty string) is required");
@@ -425,10 +426,22 @@ export class PodiumServer {
     const at = typeof ts === "number" && Number.isFinite(ts) && ts > 0 ? ts : Date.now();
     const dir = typeof cwd === "string" && cwd !== "" ? cwd : undefined;
     const lane = typeof zmxSession === "string" && zmxSession !== "" ? zmxSession : undefined;
-    const event: SessionPrompt = { sessionId, prompt, ts: at, ...(dir ? { cwd: dir } : {}), ...(lane ? { zmxSession: lane } : {}) };
+    // Attribution evidence (PromptSource). NOT advisory, unlike ts: a value that is
+    // not provably "human" or "programmatic" is dropped — the reader must never read
+    // a junk value as Lars's voice. Absent is fine (hook could not attest); the
+    // reader decides how to treat an unattested prompt (it must not claim Lars).
+    const src = source === "human" || source === "programmatic" ? source : undefined;
+    const event: SessionPrompt = {
+      sessionId,
+      prompt,
+      ts: at,
+      ...(src ? { source: src } : {}),
+      ...(dir ? { cwd: dir } : {}),
+      ...(lane ? { zmxSession: lane } : {}),
+    };
     // One line per ingest, unconditionally — the same visibility lesson as /transitions
-    // (a silent ingest outage is invisible from both ends). Log identity, never content.
-    console.error(`[podium] prompt ingested: sessionId=${sessionId}${lane ? ` zmx=${lane}` : ""} (${prompt.length} chars)`);
+    // (a silent ingest outage is invisible from both ends). Log identity + source, never content.
+    console.error(`[podium] prompt ingested: sessionId=${sessionId}${src ? ` source=${src}` : " source=unattested"}${lane ? ` zmx=${lane}` : ""} (${prompt.length} chars)`);
     this.broadcast({ kind: "prompt", prompt: event });
     return json({ ok: true });
   }

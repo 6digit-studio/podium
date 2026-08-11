@@ -4,16 +4,22 @@
 // The wake chain (mirrors turn-end-wake exactly): a human prompt is submitted to a worker
 // session → its UserPromptSubmit hook POSTs the prompt verbatim to Podium
 // (:7878/prompts) → Podium relays it on /events as {kind:"prompt"} → THIS organ applies
-// the PROVENANCE FILTER and delivers the passers as cards into the marked Arbiter
+// the ATTRIBUTION GATE and delivers the passers as cards into the marked Arbiter
 // session's TUI through the same spool-first, clamped agent-sink pattern.
 //
-// THE PROVENANCE FILTER IS THE WHOLE TRICK (frag-provenance-marker, inverted): every
-// message routed through the fleet's writers carries a leading sentinel — 📨 for
-// fleet-routed deliveries (Arbiter cues, agent-sink briefs, wakes), 🎙 for voice. A
-// worker's incoming prompt with NO leading marker is therefore, by definition, LARS
-// TALKING TO THAT WORKER DIRECTLY. The narrator's readLarsVerbatim (6digit-cordial)
-// already uses this exact filter; this organ is its proactive twin — instead of the
-// Arbiter polling each session's lastPrompt, the steer is pushed the moment it lands
+// THE ATTRIBUTION GATE IS THE WHOLE TRICK (frag-provenance-marker, inverted — and
+// earned the hard way 2026-08-11): a prompt may be called Lars's words ONLY when the
+// hook ATTESTED a human submitted it (`source:"human"`). A bare unmarked prompt is no
+// evidence of who typed — the bettermaker loop's `herdr agent prompt` paste of
+// /bettermaker surfaced as "⚡ lars-direct … — Lars → session" three times and ran real
+// uncommissioned work under a false 'Lars said' label. So: programmatic source or an
+// ABSENT source never surfaces as Lars (see shouldSurfacePrompt). On top of the
+// attestation, the marker filter still applies — 📨 for fleet-routed deliveries
+// (Arbiter cues, agent-sink briefs, wakes), 🎙 for voice; a fleet-routed cue pasted by
+// hand carries its sentinel and is never Lars-at-this-worker. The narrator's
+// readLarsVerbatim (6digit-cordial) uses the marker half of this filter; this organ is
+// its proactive twin — instead of the Arbiter polling each session's lastPrompt, the
+// steer is pushed the moment it lands
 // (belief: 6digit-arbiter/concepts/frag-arbiter-read-lars-direct.md).
 //
 // Lars's words ride the card VERBATIM — never compressed, never de-watered. The
@@ -89,15 +95,38 @@ export function isHarnessInjected(prompt: string): boolean {
 }
 
 export type PromptSessionRecord = { sessionId: string; cwd: string; title: string | null; zmxSession?: string };
-export type PromptEvent = { sessionId: string; prompt: string; ts: number; cwd?: string; zmxSession?: string };
+export type PromptEvent = {
+  sessionId: string;
+  prompt: string;
+  ts: number;
+  /** Who the hook could prove submitted this — see SessionPrompt.source. Absent = unattested. */
+  source?: "human" | "programmatic";
+  cwd?: string;
+  zmxSession?: string;
+};
+
+// A programmatic paste asserts someone else's voice until a reader proves otherwise.
+// The window within which an IDENTICAL re-submission of the same prompt to the same
+// session is a REPLAY (double-fire, a paste loop), not a second steer. A duplicate
+// steer is the emptiest possible card — the seat already has those words, and
+// awareness-only law means it could not have acted on the first copy anyway.
+const REPLAY_WINDOW_MS = 30_000;
 
 /**
- * Which ingested prompts surface to the Arbiter. Provenance first (the whole trick),
- * then GENUINENESS (a harness-injected user turn is nobody talking — see
- * isHarnessInjected), then the same loop guards as the turn-end gate: never surface Lars talking to the
- * ARBITER itself (the Arbiter already has those words — and a surfaced copy would ride
- * a delivery whose own hook re-fires), and never surface the backplane agent's own traffic
- * (by IDENTITY — a worker in her repo is a worker; see backplane.ts).
+ * Which ingested prompts surface to the Arbiter. ATTRIBUTION first (the whole trick,
+ * since 2026-08-11): a prompt surfaces as Lars's words only when the hook ATTESTS a
+ * human submitted it — `source:"programmatic"` (rpc/extension playback, headless
+ * `claude -p`) or an ABSENT source (nobody attested who typed) never claims Lars's
+ * voice. That is the defect fixed: "⚡ lars-direct … — Lars → session" asserted his
+ * voice from a bare unmarked prompt, and a programmatic paste ran real uncommissioned
+ * work under a false 'Lars said' label three times.
+ * Then PROVENANCE (the marker filter): 📨 = fleet-routed delivery (persona-send) and
+ * 🎙 = voice — a fleet-routed cue pasted by hand still carries its sentinel, so it is
+ * never Lars-at-this-worker either. Then GENUINENESS (a harness-injected user turn is
+ * nobody talking), then the same loop guards as the turn-end gate: never surface Lars
+ * talking to the ARBITER itself (the Arbiter already has those words — and a surfaced
+ * copy would ride a delivery whose own hook re-fires), and never surface the backplane
+ * agent's own traffic (by IDENTITY — a worker in her repo is a worker; see backplane.ts).
  * An UNKNOWN session is fine here — the hook carries cwd in-band, so the card can be
  * labeled without a Podium record (CHILD_SESSION claudes write no journal).
  */
@@ -106,6 +135,10 @@ export function shouldSurfacePrompt(
   session: PromptSessionRecord | undefined,
   arbiterClaudeId: string | null,
 ): { surface: boolean; why: string } {
+  if (event.source === "programmatic")
+    return { surface: false, why: "programmatic input (herdr prompt / send-keys / headless claude -p / SDK) — not Lars's voice" };
+  if (event.source == null)
+    return { surface: false, why: "unattested input source — no evidence of who typed; only an attested human prompt may be Lars" };
   if (!isLarsDirect(event.prompt)) return { surface: false, why: "marked (📨/🎙) — fleet-routed, not Lars" };
   if (isHarnessInjected(event.prompt)) return { surface: false, why: "harness-injected user turn (task-notification/system tag) — not a human prompt" };
   if (arbiterClaudeId && event.sessionId === arbiterClaudeId) {
@@ -116,7 +149,24 @@ export function shouldSurfacePrompt(
   // for where its protection went (the sink refuses an unguardable seat outright).
   if (isBackplaneAgentSession(event.sessionId) || isBackplaneAgentSession(session?.sessionId))
     return { surface: false, why: BACKPLANE_AGENT_WHY };
-  return { surface: true, why: "unmarked prompt — Lars direct to a worker" };
+  return { surface: true, why: "attested human prompt, unmarked — Lars direct to a worker" };
+}
+
+/**
+ * The replay guard: a prompt already surfaced for this session within REPLAY_WINDOW_MS,
+ * identical text, is a machine re-fire (double-submit, paste loop), not a second steer.
+ * Keeps the map trimmed to the window and returns whether the event is such a replay.
+ */
+export function isPromptReplay(
+  recent: Map<string, { text: string; ts: number }>,
+  event: PromptEvent,
+  now: number,
+  windowMs: number = REPLAY_WINDOW_MS,
+): boolean {
+  const prev = recent.get(event.sessionId);
+  if (prev != null && prev.text === event.prompt && now - prev.ts <= windowMs) return true;
+  recent.set(event.sessionId, { text: event.prompt, ts: now });
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -202,6 +252,8 @@ async function fireLarsDirectToBus(card: PromptCard): Promise<void> {
 
 export function startLarsDirectWake(): { stop: () => void } {
   const sessions = new Map<string, PromptSessionRecord>();
+  // Replay guard state: sessionId → last SURFACED steer (see isPromptReplay).
+  const recentPrompts = new Map<string, { text: string; ts: number }>();
   // No in-memory queue — the spool file is it (agent-spool.ts). `resuming` is the
   // seat-claim flag: true until the first successful delivery, re-armed by every hold.
   let resuming = true;
@@ -290,7 +342,15 @@ export function startLarsDirectWake(): { stop: () => void } {
     const arbiterSessionId = resolvePersona("arbiter").seatSessionId ?? null;
     const { surface, why } = shouldSurfacePrompt(event, session, arbiterSessionId);
     if (!surface) {
+      // Log identity + reason; NEVER the prompt text — the log is read by humans, not
+      // the seat, and the words themselves are not the point of the miss.
       console.log(`[lars-direct-wake] ${event.sessionId} — not surfacing: ${why}`);
+      return;
+    }
+    // The replay guard runs only on prompts that PASSED the gate — a duplicate of a
+    // surfaced steer is a machine re-fire, a duplicate of a silent one is nothing.
+    if (isPromptReplay(recentPrompts, event, Date.now())) {
+      console.log(`[lars-direct-wake] ${event.sessionId} — replay dropped (identical steer already surfaced within ${REPLAY_WINDOW_MS}ms)`);
       return;
     }
     // cwd in-band from the hook beats the Podium record (a journal-less session has none).
@@ -323,7 +383,7 @@ export function startLarsDirectWake(): { stop: () => void } {
       let msg: {
         kind?: string;
         sessions?: Array<{ sessionId: string; cwd: string; title: string | null; zmxSession?: string }>;
-        prompt?: { sessionId?: string; prompt?: string; ts?: number; cwd?: string; zmxSession?: string };
+        prompt?: { sessionId?: string; prompt?: string; ts?: number; source?: string; cwd?: string; zmxSession?: string };
       };
       try {
         msg = JSON.parse(String((event as MessageEvent).data));
@@ -340,6 +400,7 @@ export function startLarsDirectWake(): { stop: () => void } {
           sessionId: String(msg.prompt.sessionId),
           prompt: msg.prompt.prompt,
           ts: typeof msg.prompt.ts === "number" ? msg.prompt.ts : Date.now(),
+          source: msg.prompt.source === "programmatic" || msg.prompt.source === "human" ? msg.prompt.source : undefined,
           cwd: typeof msg.prompt.cwd === "string" && msg.prompt.cwd !== "" ? msg.prompt.cwd : undefined,
           zmxSession: typeof msg.prompt.zmxSession === "string" && msg.prompt.zmxSession !== "" ? msg.prompt.zmxSession : undefined,
         });

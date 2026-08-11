@@ -17,12 +17,18 @@
 //
 // Pi sessions are single files (no Claude-style sub-agent sidechains), so every
 // pi session is a root record.
+//
+// This source ALSO backs the `omp` harness: omp writes pi's format verbatim
+// (version 3) under its own root, ~/.omp/agent/sessions — so it's the same
+// reader with a different sessionsDir + `harness` tag, not a fork. One wrinkle:
+// an omp file may carry a `{type:"title"}` line BEFORE the session header, so
+// nothing here may assume the header is line 1 (we scan by entry.type — fine).
 
 import { watch, type FSWatcher } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import type { SessionRecord, SessionSource, SessionStatus, SourceEvent } from "./types.ts";
+import type { HarnessId, SessionRecord, SessionSource, SessionStatus, SourceEvent } from "./types.ts";
 
 // --- raw on-disk pi session shapes (only the fields we consume) ---
 
@@ -63,6 +69,12 @@ const STALE_WINDOW = 30 * 60_000;
 const SPINNER_WINDOW = 18_000;
 const TICK_INTERVAL = 5_000;
 const DIFF_MAX_LINES = 160;
+// How long a watcher may be silent before the fallback sweep treats un-reported
+// on-disk changes as a DEAD WATCHER and fails loud. FSEvents can batch delivery by
+// seconds, never by half a minute — a 30s gap with a real change in it is a dead watch.
+const WATCHER_ALIVE_WINDOW = 30_000;
+// Re-arm backoff for a watcher that keeps failing to come back.
+const WATCHER_REARM_MS = 5_000;
 
 interface SessionAccumulator {
   sessionId: string;
@@ -120,19 +132,34 @@ function toolDiff(name: string, args: Record<string, unknown> | undefined): { ol
   }
 }
 
+/** The fs watcher factory — injectable so tests can simulate a DEAD watcher (one that
+ *  never delivers events) and prove the fallback sweep keeps the source truthful. */
+export type WatchFactory = (
+  dir: string,
+  opts: { recursive: boolean },
+  cb: (event: string, filename: string | null) => void,
+) => FSWatcher;
+
 export interface PiSessionSourceOptions {
-  /** Defaults to ~/.pi/agent/sessions. */
+  /** Defaults to ~/.pi/agent/sessions. Point at ~/.omp/agent/sessions for omp. */
   sessionsDir?: string;
+  /** Harness id stamped on every emitted record. Default "pi"; "omp" for the omp root. */
+  harness?: Extract<HarnessId, "pi" | "omp">;
   /** Initial backfill window in hours (older files are seeked-to-end). Default 48. */
   backfillHours?: number;
   /** Clock injection for deterministic tests. Default Date.now. */
   now?: () => number;
+  /** Watcher factory (defaults to node:fs watch). Tests inject a fake to simulate the
+   *  dead-watcher case the size/mtime fallback sweep exists to survive. */
+  watch?: WatchFactory;
 }
 
 export class PiSessionSource implements SessionSource {
   private readonly sessionsDir: string;
+  private readonly harness: Extract<HarnessId, "pi" | "omp">;
   private readonly backfillHours: number;
   private readonly now: () => number;
+  private readonly watchImpl: WatchFactory;
 
   private sessions = new Map<string, SessionAccumulator>();
   private offsets = new Map<string, number>(); // filePath -> bytes consumed
@@ -142,13 +169,21 @@ export class PiSessionSource implements SessionSource {
   private debounce: ReturnType<typeof setTimeout> | null = null;
   private dirty = new Set<string>(); // files changed since the last flush
   private tick: ReturnType<typeof setInterval> | null = null;
+  private rearmTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopped = false;
+  private flushing = false; // a flushDirty is in flight — the sweep stands aside
+  /** Epoch ms of the last watcher event. A sweep that finds un-ingested bytes while
+   *  this is stale is a DEAD WATCHER — that is the fail-loud condition. */
+  private lastWatcherEventAt = 0;
   // Tool events only fire post-backfill — else startup replays thousands of them.
   private live = false;
 
   constructor(options: PiSessionSourceOptions = {}) {
     this.sessionsDir = options.sessionsDir ?? join(homedir(), ".pi", "agent", "sessions");
+    this.harness = options.harness ?? "pi";
     this.backfillHours = options.backfillHours ?? 48;
     this.now = options.now ?? Date.now;
+    this.watchImpl = options.watch ?? watch;
   }
 
   subscribe(listener: (event: SourceEvent) => void): () => void {
@@ -172,21 +207,136 @@ export class PiSessionSource implements SessionSource {
   async start(): Promise<void> {
     await this.scanAll();
     this.live = true; // backfill done — tailed toolCalls are now live
-    this.watcher = watch(this.sessionsDir, { recursive: true }, (_event, filename) => {
-      if (filename == null || !filename.endsWith(".jsonl")) return;
-      this.scheduleScan(join(this.sessionsDir, filename));
-    });
-    this.tick = setInterval(() => this.emitSessions(), TICK_INTERVAL);
+    this.startWatcher();
+    // The tick does the fallback SWEEP now, not just a re-emit: it walks the sessions
+    // dir, ingests anything whose size changed on disk, and emits. When the fs watcher
+    // is alive, the sweep no-ops (consumed offsets match); when it silently dies — the
+    // seat-voice-blank failure — the sweep keeps Podium truthful and FAILS LOUD.
+    this.tick = setInterval(() => void this.sweepOnce(), TICK_INTERVAL);
     this.emitSessions();
   }
 
   stop(): void {
-    this.watcher?.close();
+    this.stopped = true;
+    const w = this.watcher;
     this.watcher = null;
+    try {
+      w?.close();
+    } catch {
+      /* already closed */
+    }
+    if (this.rearmTimer != null) clearTimeout(this.rearmTimer);
     if (this.debounce != null) clearTimeout(this.debounce);
     this.dirty.clear();
     if (this.tick != null) clearInterval(this.tick);
     this.listeners.clear();
+  }
+
+  // --- the fs watcher: the FAST path, with lifecycle guards ---
+
+  private startWatcher(): void {
+    if (this.stopped || this.watcher != null) return;
+    let w: FSWatcher;
+    try {
+      w = this.watchImpl(this.sessionsDir, { recursive: true }, (_event, filename) => {
+        this.lastWatcherEventAt = this.now();
+        if (filename == null || !filename.endsWith(".jsonl")) return;
+        this.scheduleScan(join(this.sessionsDir, filename));
+      });
+    } catch (err) {
+      console.error(`[pi] cannot watch ${this.sessionsDir}: ${err instanceof Error ? err.message : String(err)} — the fallback sweep still covers the data`);
+      this.scheduleRearm();
+      return;
+    }
+    this.watcher = w;
+    w.on("error", (err) => {
+      // An errored watch usually closes itself — the 'close' handler re-arms. Log for
+      // the record either way; a watcher that dies is exactly the blank-voice case.
+      console.error(`[pi] fs watcher on ${this.sessionsDir} errored: ${err instanceof Error ? err.message : String(err)}`);
+      try {
+        w.close();
+      } catch {
+        /* already closed */
+      }
+    });
+    w.on("close", () => {
+      if (this.stopped) return; // stop() closed it deliberately
+      if (this.watcher !== w) return; // a re-arm already replaced it
+      this.watcher = null;
+      console.error(`[pi] fs watcher on ${this.sessionsDir} closed unexpectedly — re-arming; the fallback sweep covers the gap`);
+      this.scheduleRearm();
+    });
+  }
+
+  private scheduleRearm(): void {
+    if (this.rearmTimer != null || this.stopped) return;
+    this.rearmTimer = setTimeout(() => {
+      this.rearmTimer = null;
+      this.startWatcher();
+    }, WATCHER_REARM_MS);
+  }
+
+  // --- the fallback sweep: the TRUTH path (dead-watcher backstop, fails loud) ---
+
+  /**
+   * Walk the sessions dir and ingest anything whose SIZE changed on disk, whether or
+   * not the fs watcher reported it. This is the backup check that did not exist the
+   * night the seat's voice went blank (2026-08-11): a recursive fs watch on macOS can
+   * silently drop events or close on its own, and with no sweep the source just froze —
+   * Podium kept serving the stale snapshot, no new delta ever arrived, and the wake
+   * went quiet for that harness with nothing in any log to say why.
+   *
+   * FAILS LOUD: any change the sweep ingests that the watcher had NOT queued, while the
+   * watcher's last event is older than WATCHER_ALIVE_WINDOW, is a dead or dropping
+   * watcher — logged as an error and the watcher is re-armed. (A change the watcher
+   * scheduled is skipped here — the armed flush owns it — and a watcher that fired
+   * recently is assumed late-but-alive, so a slow-yet-healthy watcher never false-alarms.)
+   *
+   * Public so tests can drive it deterministically without the fs watcher's timing.
+   */
+  async sweepOnce(): Promise<void> {
+    if (this.debounce != null || this.flushing) return; // a live flush owns the set
+    let missed = 0;
+    let files: string[];
+    try {
+      files = await this.walk(this.sessionsDir);
+    } catch (err) {
+      console.error(`[pi] fallback sweep cannot read ${this.sessionsDir}:`, err);
+      return;
+    }
+    const cutoff = this.now() - this.backfillHours * 3_600_000;
+    const now = this.now();
+    const watcherStale = now - this.lastWatcherEventAt > WATCHER_ALIVE_WINDOW;
+    for (const file of files) {
+      let size: number;
+      let mtimeMs: number;
+      try {
+        const info = await stat(file);
+        size = info.size;
+        mtimeMs = info.mtimeMs;
+      } catch {
+        continue; // vanished mid-walk — nothing to ingest
+      }
+      if (this.offsets.get(file) === size) continue; // consumed — unchanged
+      const watcherQueuedIt = this.dirty.has(file);
+      try {
+        if (mtimeMs >= cutoff) await this.ingestFile(file);
+        else await this.ingestHeaderOnly(file, size);
+      } catch (err) {
+        console.error(`[pi] fallback sweep ingest failed for ${file}:`, err);
+        continue;
+      }
+      // The watcher may have scheduled it a beat after our snapshot (a live race) — only
+      // count as a miss if it is STILL not queued and the watcher looks dead.
+      if (!watcherQueuedIt && !this.dirty.has(file) && watcherStale) missed += 1;
+    }
+    if (missed > 0) {
+      console.error(
+        `[pi] FALLBACK SWEEP caught ${missed} change(s) the fs watcher never reported (size/mtime) — the watcher on ${this.sessionsDir} is dead or dropping events; the sweep kept Podium truthful. Re-arming the watcher.`,
+      );
+      this.scheduleRearm();
+    }
+    this.emitSessions();
   }
 
   // --- internals ---
@@ -209,21 +359,27 @@ export class PiSessionSource implements SessionSource {
   /** Ingest every file dirtied since the last flush, then emit once. Public so tests can
    *  drive coalescing without depending on the fs watcher's timing. */
   async flushDirty(): Promise<void> {
-    if (this.debounce != null) {
-      clearTimeout(this.debounce);
-      this.debounce = null;
+    if (this.flushing) return; // re-entrant call — the in-flight flush takes the set
+    this.flushing = true;
+    try {
+      if (this.debounce != null) {
+        clearTimeout(this.debounce);
+        this.debounce = null;
+      }
+      const files = [...this.dirty];
+      this.dirty.clear();
+      await Promise.all(
+        files.map((filePath) =>
+          // Fail loud per-file, but one bad file must not skip the others' emit.
+          this.ingestFile(filePath).catch((err) => {
+            console.error(`[pi] ingest failed for ${filePath}:`, err);
+          }),
+        ),
+      );
+      this.emitSessions();
+    } finally {
+      this.flushing = false;
     }
-    const files = [...this.dirty];
-    this.dirty.clear();
-    await Promise.all(
-      files.map((filePath) =>
-        // Fail loud per-file, but one bad file must not skip the others' emit.
-        this.ingestFile(filePath).catch((err) => {
-          console.error(`[pi] ingest failed for ${filePath}:`, err);
-        }),
-      ),
-    );
-    this.emitSessions();
   }
 
   /** Public so tests can drive ingest deterministically without the fs watcher. */
@@ -443,7 +599,7 @@ export class PiSessionSource implements SessionSource {
   private toRecord(acc: SessionAccumulator): SessionRecord {
     const first = [...acc.outstandingTools.entries()][0];
     return {
-      harness: "pi",
+      harness: this.harness,
       sessionId: acc.sessionId,
       agentId: null,
       parentSessionId: null,

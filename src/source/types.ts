@@ -6,8 +6,17 @@
 /**
  * Canonical agent harness id. Aligns with prose's `SourceType` vocabulary so
  * read adapters, the API, and (later) the chrome wire stay consistent.
+ * `omp` is pi's descendant harness — same on-disk session format, own root
+ * (~/.omp/agent/sessions), so it gets its own id rather than folding into `pi`.
  */
-export type HarnessId = "claude-code" | "codex" | "opencode" | "cursor" | "antigravity" | "pi";
+export type HarnessId =
+  | "claude-code"
+  | "codex"
+  | "opencode"
+  | "cursor"
+  | "antigravity"
+  | "pi"
+  | "omp";
 
 /** Derived liveness/attention status for a session. */
 export type SessionStatus =
@@ -128,16 +137,37 @@ export type SessionTransition = {
 };
 
 /**
- * An incoming HUMAN PROMPT to a session, ingested from a UserPromptSubmit hook
+ * WHO submitted the prompt — the attribution evidence the lars-direct wake organ
+ * gates on (deficit it used to hand-wave: "unmarked ⇒ Lars" with no proof of who
+ * typed; a programmatic paste asserted his voice three times on 2026-08-11).
+ *
+ * Set by the HOOK at ingest time from harness-truth the hook can actually prove:
+ *   - Claude Code UserPromptSubmit: "human" for an interactive TUI prompt,
+ *     "programmatic" for headless `claude -p` / SDK invocations.
+ *   - OMP's extension `input` event: its InputSource taxonomy maps
+ *     interactive → "human"; rpc / extension → "programmatic".
+ *   - Absent = UNVERIFIED: nobody attested who typed, so readers must not
+ *     attribute it to Lars. The wake organ treats absence as not-Lars.
+ */
+export type PromptSource = "human" | "programmatic";
+
+/**
+ * An incoming PROMPT to a session, ingested from a UserPromptSubmit hook
  * (POST /prompts). Same dumb-hook doctrine as SessionTransition: the hook reports
  * the prompt verbatim with no judgment — PROVENANCE classification (a leading 📨 =
- * fleet-routed cue, 🎙 = voice, unmarked = Lars talking to the session directly)
- * and gating stay with the reader (the lars-direct wake organ).
+ * fleet-routed cue, 🎙 = voice, unmarked = Lars talking to the session directly,
+ * and only when `source` attests a human) and gating stay with the reader
+ * (the lars-direct wake organ).
  */
 export type SessionPrompt = {
   sessionId: string;
   /** The submitted prompt text, verbatim (leading provenance marker included). */
   prompt: string;
+  /**
+   * Who submitted it, per the hook's own provenance (see PromptSource). Absent
+   * means the hook could not attest — never read as Lars's voice.
+   */
+  source?: PromptSource;
   /**
    * The session's cwd as the hook saw it. Carried in-band because a hook can fire
    * for a session the journal projection doesn't know (e.g. CHILD_SESSION claudes

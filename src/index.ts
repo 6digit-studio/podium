@@ -15,7 +15,13 @@ import type { ChromeContract } from "./contract/types.ts";
 import { MockChromeContract } from "./contract/mock.ts";
 import { UnixSocketChromeContract } from "./contract/socket.ts";
 import { discoverSupacodeSocket } from "./contract/discover.ts";
-import { CompositeSessionSource, defaultOpencodeDbPath, defaultPiSessionsDir, defaultSessionSources } from "./source/index.ts";
+import {
+  CompositeSessionSource,
+  defaultOmpSessionsDir,
+  defaultOpencodeDbPath,
+  defaultPiSessionsDir,
+  defaultSessionSources,
+} from "./source/index.ts";
 import { AuthoritativeStatusSource } from "./source/authoritative-status.ts";
 import type { TranscriptReader } from "./transcript/index.ts";
 import { FileTranscriptReader, OpencodeTranscriptReader, PiTranscriptReader } from "./transcript/index.ts";
@@ -41,8 +47,13 @@ if (existsSync(opencodeDbPath)) {
     db: new Database(opencodeDbPath, { readonly: true }),
   });
 }
+// pi and omp share one on-disk format, so they share one reader class — each
+// gated on its own root existing (mirrors defaultSessionSources' mounts).
 if (existsSync(defaultPiSessionsDir())) {
   transcriptReaders.pi = new PiTranscriptReader();
+}
+if (existsSync(defaultOmpSessionsDir())) {
+  transcriptReaders.omp = new PiTranscriptReader();
 }
 await source.start();
 
