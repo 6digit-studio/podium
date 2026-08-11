@@ -306,6 +306,43 @@ describe("the fallback sweep — the dead-watcher backup (2026-08-11)", () => {
     }
   });
 
+  test("FAILS LOUD once per dead-watcher EPISODE — not once per sweep", async () => {
+    // A persistent dead watcher must not bury the log with the same line every 5s:
+    // one loud line per episode, while the sweep keeps ingesting on every pass.
+    const errs: string[] = [];
+    const spy = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      errs.push(args.map(String).join(" "));
+    });
+    try {
+      await withSessions(
+        {
+          "p/s14.jsonl": header("sess-14", "/r", T0) + "\n" + msg("m1", null, T0 + 1, { role: "user", content: "start" }) + "\n",
+        },
+        async (dir) => {
+          const source = new PiSessionSource({ sessionsDir: dir, now: clock(T0 + 60_000), watch: deadWatch });
+          await source.start();
+          const path = join(dir, "p/s14.jsonl");
+
+          await appendFile(path, msg("m2", "m1", T0 + 2, { role: "assistant", content: [{ type: "text", text: "one" }], stopReason: "stop" }) + "\n");
+          await source.sweepOnce(); // episode 1, first miss → logs
+          expect(errs.filter((l) => l.includes("FALLBACK SWEEP"))).toHaveLength(1);
+
+          // The watcher stays dead; more appends, more sweeps — the DATA keeps flowing,
+          // the loud line does not repeat (the true overload pending, the episode held).
+          await appendFile(path, msg("m3", "m2", T0 + 3, { role: "assistant", content: [{ type: "text", text: "two" }], stopReason: "stop" }) + "\n");
+          await source.sweepOnce();
+          await appendFile(path, msg("m4", "m3", T0 + 4, { role: "assistant", content: [{ type: "text", text: "three" }], stopReason: "stop" }) + "\n");
+          await source.sweepOnce();
+          expect(source.snapshot()[0]!.lastText).toBe("three"); // every append ingested
+          expect(errs.filter((l) => l.includes("FALLBACK SWEEP"))).toHaveLength(1); // but ONE loud line
+          source.stop();
+        },
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   test("the omp harness rides the same live + sweep machinery, tagged omp", async () => {
     await withSessions(
       {

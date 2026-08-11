@@ -76,6 +76,10 @@ const WATCHER_ALIVE_WINDOW = 30_000;
 // Re-arm backoff for a watcher that keeps failing to come back.
 const WATCHER_REARM_MS = 5_000;
 
+/** Named handle types (rule: no ReturnType<typeof …> in fields). */
+type Timer = ReturnType<typeof setTimeout>;
+type Interval = ReturnType<typeof setInterval>;
+
 interface SessionAccumulator {
   sessionId: string;
   cwd: string;
@@ -166,15 +170,21 @@ export class PiSessionSource implements SessionSource {
   private filePathToSession = new Map<string, string>(); // filePath -> sessionId (from header)
   private watcher: FSWatcher | null = null;
   private listeners = new Set<(event: SourceEvent) => void>();
-  private debounce: ReturnType<typeof setTimeout> | null = null;
+  private debounce: Timer | null = null;
   private dirty = new Set<string>(); // files changed since the last flush
-  private tick: ReturnType<typeof setInterval> | null = null;
-  private rearmTimer: ReturnType<typeof setTimeout> | null = null;
+  private tick: Interval | null = null;
+  private rearmTimer: Timer | null = null;
+  private rearmDelayMs = WATCHER_REARM_MS;
   private stopped = false;
   private flushing = false; // a flushDirty is in flight — the sweep stands aside
   /** Epoch ms of the last watcher event. A sweep that finds un-ingested bytes while
    *  this is stale is a DEAD WATCHER — that is the fail-loud condition. */
   private lastWatcherEventAt = 0;
+  /** True once the current dead-watcher episode has FAILED LOUD — the error line
+   *  fires once per episode, not once per 5s sweep, or a persistent dead watcher
+   *  would bury the truth of everything else in the log with it. Cleared by any
+   *  sign of watcher life (an event, or a successful re-arm). */
+  private missedLogged = false;
   // Tool events only fire post-backfill — else startup replays thousands of them.
   private live = false;
 
@@ -240,6 +250,8 @@ export class PiSessionSource implements SessionSource {
     try {
       w = this.watchImpl(this.sessionsDir, { recursive: true }, (_event, filename) => {
         this.lastWatcherEventAt = this.now();
+        this.missedLogged = false;
+        this.rearmDelayMs = WATCHER_REARM_MS;
         if (filename == null || !filename.endsWith(".jsonl")) return;
         this.scheduleScan(join(this.sessionsDir, filename));
       });
@@ -249,6 +261,8 @@ export class PiSessionSource implements SessionSource {
       return;
     }
     this.watcher = w;
+    this.missedLogged = false;
+    this.rearmDelayMs = WATCHER_REARM_MS;
     w.on("error", (err) => {
       // An errored watch usually closes itself — the 'close' handler re-arms. Log for
       // the record either way; a watcher that dies is exactly the blank-voice case.
@@ -270,10 +284,14 @@ export class PiSessionSource implements SessionSource {
 
   private scheduleRearm(): void {
     if (this.rearmTimer != null || this.stopped) return;
+    // Backoff: a watcher that fails to come back doubles its retry gap (capped), so a
+    // permanently-dead watch cannot spin a tight re-arm loop forever. A successful
+    // startWatcher (or any watcher event) resets the delay.
     this.rearmTimer = setTimeout(() => {
       this.rearmTimer = null;
       this.startWatcher();
-    }, WATCHER_REARM_MS);
+    }, this.rearmDelayMs);
+    this.rearmDelayMs = Math.min(this.rearmDelayMs * 2, 60_000);
   }
 
   // --- the fallback sweep: the TRUTH path (dead-watcher backstop, fails loud) ---
@@ -331,9 +349,12 @@ export class PiSessionSource implements SessionSource {
       if (!watcherQueuedIt && !this.dirty.has(file) && watcherStale) missed += 1;
     }
     if (missed > 0) {
-      console.error(
-        `[pi] FALLBACK SWEEP caught ${missed} change(s) the fs watcher never reported (size/mtime) — the watcher on ${this.sessionsDir} is dead or dropping events; the sweep kept Podium truthful. Re-arming the watcher.`,
-      );
+      if (!this.missedLogged) {
+        this.missedLogged = true;
+        console.error(
+          `[pi] FALLBACK SWEEP caught ${missed} change(s) the fs watcher never reported (size/mtime) — the watcher on ${this.sessionsDir} is dead or dropping events; the sweep kept Podium truthful. Re-arming the watcher.`,
+        );
+      }
       this.scheduleRearm();
     }
     this.emitSessions();
