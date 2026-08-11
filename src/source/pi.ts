@@ -182,8 +182,9 @@ export class PiSessionSource implements SessionSource {
   private lastWatcherEventAt = 0;
   /** True once the current dead-watcher episode has FAILED LOUD — the error line
    *  fires once per episode, not once per 5s sweep, or a persistent dead watcher
-   *  would bury the truth of everything else in the log with it. Cleared by any
-   *  sign of watcher life (an event, or a successful re-arm). */
+   *  would bury the truth of everything else in the log with it. Cleared ONLY by
+   *  evidence of watcher life (a real watcher event) — a re-arm that succeeds but
+   *  delivers nothing is still the same dead episode. */
   private missedLogged = false;
   // Tool events only fire post-backfill — else startup replays thousands of them.
   private live = false;
@@ -249,6 +250,10 @@ export class PiSessionSource implements SessionSource {
     let w: FSWatcher;
     try {
       w = this.watchImpl(this.sessionsDir, { recursive: true }, (_event, filename) => {
+        // EVIDENCE OF LIFE only — a watch creation that succeeds but delivers nothing
+        // is still a dead watcher, so startWatcher() deliberately does NOT clear the
+        // episode gate; only a real event does. Otherwise a dead-on-arrival re-arm
+        // would re-log the fail-loud line on every retry cycle.
         this.lastWatcherEventAt = this.now();
         this.missedLogged = false;
         this.rearmDelayMs = WATCHER_REARM_MS;
@@ -261,8 +266,6 @@ export class PiSessionSource implements SessionSource {
       return;
     }
     this.watcher = w;
-    this.missedLogged = false;
-    this.rearmDelayMs = WATCHER_REARM_MS;
     w.on("error", (err) => {
       // An errored watch usually closes itself — the 'close' handler re-arms. Log for
       // the record either way; a watcher that dies is exactly the blank-voice case.
