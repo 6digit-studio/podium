@@ -74,6 +74,58 @@ describe("AuthoritativeStatusSource — death detection", () => {
     src.stop();
   });
 
+  // 2026-08-12 — the FOURTH false "SESSION DIED" of the day. A session doing long
+  // generative work (a survey sub-agent, a design thread mid-think) can sit beat-less
+  // and tool-less past hangMs while genuinely alive: it neither fires a tool-start
+  // (no tool in flight) nor a beat (no tool finished) for minutes at a time. The old
+  // detector declared "dead" on the FIRST sweep past hangMs; the session then resumed
+  // and kept working, so four false death-wakes hit the Arbiter. Fix: a session must
+  // be observed quiet past hangMs across `deathConfirm` CONSECUTIVE sweeps before it
+  // is declared dead, and any beat/tool-start/stop resets the count. A real crash
+  // never beats again, so confirmation only delays genuine detection by
+  // deathCheckMs * (confirm-1). This test pins the recover-before-confirm class:
+  // a stall that crosses hangMs, then a fresh beat, must produce NO death.
+  test("regression — stall past hangMs, then recover with a fresh beat (before confirm): NO death", async () => {
+    const src = new AuthoritativeStatusSource(fakeInner([]), {
+      hangMs: 30,
+      deathCheckMs: 20,
+      deathConfirm: 5, // wide confirm so the stall never reaches threshold before recovery
+    });
+    const events: SourceEvent[] = [];
+    src.subscribe((e) => events.push(e));
+    await src.start();
+
+    src.record({ sessionId: "recover", event: "beat", ts: Date.now() }); // arms, starts hang window
+    await sleep(100); // past hangMs, several sweeps accumulate suspects but < confirm
+    expect(deadCount(events)).toBe(0); // NOT dead yet — waiting on confirmation
+
+    src.record({ sessionId: "recover", event: "beat", ts: Date.now() }); // recovers — resets suspects
+    await sleep(60); // now silent again, but the fresh beat restarted everything
+    expect(deadCount(events)).toBe(0);
+    src.stop();
+  });
+
+  // Same class, opposite tail: a stall that does NOT recover — stays quiet past hangMs
+  // across the full confirm window — must STILL be declared dead. Proves the debounce
+  // only delays genuine crash detection, never suppresses it.
+  test("regression — sustained silence past hangMs AND confirm: death still fires (real hang preserved)", async () => {
+    const src = new AuthoritativeStatusSource(fakeInner([]), {
+      hangMs: 30,
+      deathCheckMs: 20,
+      deathConfirm: 3,
+    });
+    const events: SourceEvent[] = [];
+    src.subscribe((e) => events.push(e));
+    await src.start();
+
+    src.record({ sessionId: "sustained", event: "beat", ts: Date.now() });
+    await sleep(150); // past hangMs and past 3 consecutive confirm sweeps
+
+    expect(deadCount(events)).toBe(1);
+    src.stop();
+  });
+
+
   // The three gate cases from the 2026-07-11 false-positive fix, stated exactly as
   // the incident named them: beat/stop is a per-session ARM/DISARM state machine.
   function deadCount(events: SourceEvent[]): number {

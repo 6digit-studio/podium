@@ -56,14 +56,29 @@ import type { SessionRecord, SessionSource, SessionTransition, SourceEvent } fro
 // crash 5 min late than false-positive a long tool-less generation. Tunable via env.
 const DEFAULT_HANG_MS = Number.parseInt(process.env.PODIUM_HANG_MS ?? "300000", 10);
 const DEFAULT_DEATH_CHECK_MS = Number.parseInt(process.env.PODIUM_DEATH_CHECK_MS ?? "30000", 10);
+// A session that went silent past `hangMs` must be observed quiet across THIS many
+// CONSECUTIVE sweeps before it is declared dead. Earned 2026-08-12 (fourth false
+// "SESSION DIED" of the day): a session doing long generative work — a survey
+// sub-agent, a design thread mid-think — can sit beat-less and tool-less past hangMs
+// while genuinely alive, and a single past-threshold sweep false-fires. A real crash
+// never beats again, so confirmation only delays genuine detection by
+// `deathCheckMs * (confirm - 1)` (~60s at defaults) — a trivial cost against the
+// harm of waking the Arbiter over a live session. Reset on any beat/tool-start/stop.
+const DEFAULT_DEATH_CONFIRM = 3;
 const BEAT_PRUNE_MS = 60 * 60_000; // forget beats older than an hour (bounded memory)
+
+/** A setInterval handle, given a stable name so callers don't reference the impl helper. */
+export type DeathTimer = ReturnType<typeof setInterval>;
 
 export interface AuthoritativeStatusOptions {
   /** Silent-after-last-beat window before a session is declared dead/hung. */
   hangMs?: number;
   /** How often the death detector sweeps. */
   deathCheckMs?: number;
+  /** Consecutive past-threshold sweeps required before a death is declared. */
+  deathConfirm?: number;
 }
+
 
 export class AuthoritativeStatusSource implements SessionSource {
   private readonly stops = new Map<string, number>(); // sessionId → last authoritative stop ts (status-override only)
@@ -80,14 +95,18 @@ export class AuthoritativeStatusSource implements SessionSource {
   // Independent of `armed` — suppresses checkDeaths regardless of hangMs. See header note.
   private readonly toolInFlight = new Set<string>();
   private readonly deadFlagged = new Set<string>(); // emitted "dead" already (don't repeat)
+  // sessionId → consecutive sweeps observed quiet past hangMs (confirmation debounce).
+  private readonly suspects = new Map<string, number>();
   private readonly listeners = new Set<(event: SourceEvent) => void>();
   private readonly hangMs: number;
   private readonly deathCheckMs: number;
-  private deathTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly deathConfirm: number;
+  private deathTimer: DeathTimer | null = null;
 
   constructor(private readonly inner: SessionSource, options: AuthoritativeStatusOptions = {}) {
     this.hangMs = options.hangMs ?? DEFAULT_HANG_MS;
     this.deathCheckMs = options.deathCheckMs ?? DEFAULT_DEATH_CHECK_MS;
+    this.deathConfirm = options.deathConfirm ?? DEFAULT_DEATH_CONFIRM;
   }
 
   async start(): Promise<void> {
@@ -131,6 +150,7 @@ export class AuthoritativeStatusSource implements SessionSource {
       // for ordering). Subsequent beat-silence is expected idle, not a hang.
       this.armed.delete(sessionId);
       this.toolInFlight.delete(sessionId); // whatever tool triggered this turn is moot now
+      this.suspects.delete(sessionId); // a clean stop is never a hang — clearthe debounce
       const snapshot = this.snapshot();
       for (const listener of this.listeners) {
         listener({ kind: "sessions", sessions: snapshot });
@@ -148,6 +168,7 @@ export class AuthoritativeStatusSource implements SessionSource {
       this.armed.add(sessionId);
       this.deadFlagged.delete(sessionId);
       this.toolInFlight.delete(sessionId);
+      this.suspects.delete(sessionId); // a fresh beat proves life — clearthe debounce
       const stop = this.stops.get(sessionId);
       if (stop != null && ts > stop) this.stops.delete(sessionId);
       this.emitTransition(transition);
@@ -160,6 +181,7 @@ export class AuthoritativeStatusSource implements SessionSource {
       // itself arm/disarm or touch `beats`; a session with no beat yet this turn stays
       // exactly as armed/disarmed as it was (see header note on the residual this leaves).
       this.toolInFlight.add(sessionId);
+      this.suspects.delete(sessionId); // a tool starting proves life — clearthe debounce
       this.emitTransition(transition);
       return;
     }
@@ -201,13 +223,27 @@ export class AuthoritativeStatusSource implements SessionSource {
         this.deadFlagged.delete(sessionId);
         this.armed.delete(sessionId);
         this.toolInFlight.delete(sessionId);
+        this.suspects.delete(sessionId);
         continue;
       }
       if (this.deadFlagged.has(sessionId)) continue;
       if (!this.armed.has(sessionId)) continue; // disarmed by a stop — cleanly idle, not dead
       if (this.toolInFlight.has(sessionId)) continue; // a tool is running — alive, just beat-less
-      if (now - beatTs <= this.hangMs) continue; // still within the alive window
-      // Was working, went silent, never said stop → crashed or hung mid-turn.
+      if (now - beatTs <= this.hangMs) {
+        this.suspects.delete(sessionId); // back inside the alive window — not a candidate
+        continue;
+      }
+      // Past the hang window while armed: a suspected hang. It must STAY quiet across
+      // `deathConfirm` consecutive sweeps before we call it dead — a real crash never
+      // beats/arcs again, so confirmation costs only `deathCheckMs * (confirm-1)` on
+      // genuine deaths, and it kills the class where a session merely STALLS past
+      // hangMs (long generative work, no tool calls) then recovers and keeps going.
+      const n = (this.suspects.get(sessionId) ?? 0) + 1;
+      if (n < this.deathConfirm) {
+        this.suspects.set(sessionId, n);
+        continue;
+      }
+      this.suspects.delete(sessionId);
       this.deadFlagged.add(sessionId);
       const transition: SessionTransition = { sessionId, event: "dead", ts: beatTs };
       for (const listener of this.listeners) listener({ kind: "transition", transition });
