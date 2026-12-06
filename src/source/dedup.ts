@@ -9,6 +9,11 @@ import type {
 // they describe the same live session. Generous enough for idle drift,
 // tight enough that two same-cwd sessions an hour apart don't collide.
 const DEDUP_WINDOW_MS = 30 * 60_000;
+// Second correlation signal (Lars-ratified fix, 2026-12-06): agent-db
+// last_activity_at LAGS terminal activity — devin writes on turn boundaries
+// while herdr reports continuously — so the activity window alone misses
+// most merges. createdAt (pane spawn ≈ session create) doesn't lag; a
+// same-harness+cwd candidate within the window of EITHER signal is a match.
 const HERDR_ADDRESS = /^t[0-9a-z]{1,4}$/i;
 
 function isAgentTerminal(s: SessionRecord): boolean {
@@ -60,7 +65,10 @@ export class DedupSessionSource implements SessionSource {
           d.harness === t.harness &&
           d.cwd !== "" &&
           d.cwd === t.cwd &&
-          Math.abs(d.lastActivity - t.lastActivity) <= DEDUP_WINDOW_MS,
+          (Math.abs(d.lastActivity - t.lastActivity) <= DEDUP_WINDOW_MS ||
+            (d.createdAt != null &&
+              t.createdAt != null &&
+              Math.abs(d.createdAt - t.createdAt) <= DEDUP_WINDOW_MS)),
       );
       if (candidates.length === 0) continue;
       let d: SessionRecord | undefined;
