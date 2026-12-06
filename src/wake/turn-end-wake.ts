@@ -38,7 +38,7 @@ import * as spool from "./agent-spool";
 import {
   personaSend,
   resolvePersona,
-} from "/Users/larsde/src/6digit-cordial/src/bun/persona-send";
+} from "../../../6digit-cordial/src/bun/persona-send";
 
 const PODIUM_URL = process.env.CORDIAL_PODIUM_URL ?? "http://127.0.0.1:7878";
 // The Cordial signals bus (:6285). A gated turn-end is ALSO fired here so the War Room

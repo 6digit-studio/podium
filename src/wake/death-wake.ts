@@ -12,7 +12,7 @@
 // inherit cordial's outage. ("Always-up" is only true while com.6digit.wake is loaded —
 // if it isn't, this never fires.)
 
-import { personaSend } from "/Users/larsde/src/6digit-cordial/src/bun/persona-send";
+import { personaSend } from "../../../6digit-cordial/src/bun/persona-send";
 import { readArbiterMarker } from "./arbiter-marker";
 import { lastPlannedExit } from "./planned-exit";
 

@@ -36,7 +36,7 @@ import { basename } from "node:path";
 // once read marker.zmxSession directly, which was null under herdr, so it held every card
 // with "no arbiter marked". persona-send resolves the seat's ACTIVE road (a herdr pane or
 // ACP) from the registry + marker. Same absolute-path import.
-import { personaSend, resolvePersona } from "/Users/larsde/src/6digit-cordial/src/bun/persona-send";
+import { personaSend, resolvePersona } from "../../../6digit-cordial/src/bun/persona-send";
 import { BACKPLANE_AGENT_WHY, isBackplaneAgentSession } from "./backplane";
 // The agent sink's queue of record — the same module and the same shared spool file the
 // turn-end organ drains, with this organ's own cursor. See agent-spool.ts for the horizon.
