@@ -62,8 +62,27 @@ export class DedupSessionSource implements SessionSource {
           d.cwd === t.cwd &&
           Math.abs(d.lastActivity - t.lastActivity) <= DEDUP_WINDOW_MS,
       );
-      if (candidates.length !== 1) continue;
-      const d = candidates[0];
+      if (candidates.length === 0) continue;
+      let d: SessionRecord | undefined;
+      if (candidates.length === 1) {
+        d = candidates[0];
+      } else if (t.createdAt != null) {
+        // Spawn-time tiebreak: among same-cwd/window candidates, the session
+        // created closest to the terminal's own created_ms is the match —
+        // only when decisively closest (<= half the runner-up gap) so a
+        // near-tie still keeps both rather than guessing wrong.
+        const ranked = candidates
+          .filter((c) => c.createdAt != null)
+          .map((c) => ({ c, gap: Math.abs(c.createdAt! - t.createdAt!) }))
+          .sort((a, b) => a.gap - b.gap);
+        if (
+          ranked.length > 0 &&
+          (ranked.length === 1 || ranked[0].gap <= ranked[1].gap / 2)
+        ) {
+          d = ranked[0].c;
+        }
+      }
+      if (!d) continue;
       drop.add(t.sessionId);
       merged.set(d.sessionId, {
         ...d,

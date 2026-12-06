@@ -284,6 +284,7 @@ export class DevinSessionSource implements SessionSource {
       isSidechain: false,
       turnCount: acc.turnCount,
       transcriptPath: `db://devin/${acc.sessionId}`,
+      createdAt: acc.timeCreated,
     };
   }
 

@@ -67,6 +67,10 @@ export interface SessionRecord {
    * through this list; sessionId stays the canonical node identity.
    */
   aliases?: string[];
+  /** Epoch ms when the underlying session/terminal was created. Sources that
+   *  know it (devin db created_at, herdr terminal created_ms) populate it;
+   *  dedup uses it as the spawn-time tiebreak when cwd+window is ambiguous. */
+  createdAt?: number;
   /** Node identity: the sessionId for a root, the agentId for a sub-agent. */
   sessionId: string;
   /** This record's own agentId if it is a sub-agent transcript; null for a root. */
