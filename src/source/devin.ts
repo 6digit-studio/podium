@@ -51,7 +51,10 @@ export class DevinSessionSource implements SessionSource {
   constructor(options: DevinSessionSourceOptions = {}) {
     this.dbPath = options.dbPath ?? join(homedir(), ".local", "share", "devin", "cli", "sessions.db");
     this.injectedDb = options.db ?? null;
-    this.backfillHours = options.backfillHours ?? 48;
+    // 7d, not 48h: quiet sessions must still exist as dedup candidates —
+    // a herdr terminal hosting a >48h-quiet devin session otherwise stays
+    // a thin record forever (merge-coverage fix, Lars-ratified 2026-12-06).
+    this.backfillHours = options.backfillHours ?? 168;
     this.now = options.now ?? Date.now;
   }
 

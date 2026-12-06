@@ -9,6 +9,12 @@ import type {
 // they describe the same live session. Generous enough for idle drift,
 // tight enough that two same-cwd sessions an hour apart don't collide.
 const DEDUP_WINDOW_MS = 30 * 60_000;
+// createdAt gets a wider window than activity: pane spawn and session
+// create drift further apart than live-activity timestamps do. Resumed
+// sessions still can't match on createdAt (old create vs new pane) —
+// the activity window covers them when they wake; ambiguity-refusal
+// stays strict either way.
+const CREATEDAT_WINDOW_MS = 2 * 60 * 60_000;
 // Second correlation signal (Lars-ratified fix, 2026-12-06): agent-db
 // last_activity_at LAGS terminal activity — devin writes on turn boundaries
 // while herdr reports continuously — so the activity window alone misses
@@ -68,7 +74,7 @@ export class DedupSessionSource implements SessionSource {
           (Math.abs(d.lastActivity - t.lastActivity) <= DEDUP_WINDOW_MS ||
             (d.createdAt != null &&
               t.createdAt != null &&
-              Math.abs(d.createdAt - t.createdAt) <= DEDUP_WINDOW_MS)),
+              Math.abs(d.createdAt - t.createdAt) <= CREATEDAT_WINDOW_MS)),
       );
       if (candidates.length === 0) continue;
       let d: SessionRecord | undefined;
