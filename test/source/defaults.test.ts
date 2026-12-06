@@ -8,8 +8,11 @@ import { defaultSessionSources } from "../../src/source/defaults.ts";
 // isolated regardless of what's installed on the machine running the tests.
 const ABSENT = {
   opencodeDbPath: "/nope/does/not/exist.db",
+  devinDbPath: "/nope/does/not/exist-devin.db",
   piSessionsDir: "/nope/no/pi/here",
   ompSessionsDir: "/nope/no/omp/here",
+  deepseekSessionsDir: "/nope/no/dsh/here",
+  herdrEventsPath: "/nope/no/herdr/events.jsonl",
 };
 
 describe("defaultSessionSources", () => {
@@ -32,6 +35,20 @@ describe("defaultSessionSources", () => {
     expect(mounted.some((m) => m.harness === "opencode")).toBe(false);
   });
 
+  test("mounts Devin when its DB exists on disk", () => {
+    const dir = mkdtempSync(join(tmpdir(), "podium-defaults-devin-"));
+    const dbPath = join(dir, "sessions.db");
+    writeFileSync(dbPath, ""); // existence is all the factory checks
+    const mounted = defaultSessionSources({ ...ABSENT, devinDbPath: dbPath });
+    expect(mounted.map((m) => m.harness)).toEqual(["claude-code", "cursor", "devin"]);
+    expect(mounted.find((m) => m.harness === "devin")?.label).toBe("Devin");
+  });
+
+  test("omits Devin when its DB is absent", () => {
+    const mounted = defaultSessionSources(ABSENT);
+    expect(mounted.some((m) => m.harness === "devin")).toBe(false);
+  });
+
   test("mounts pi when its sessions dir exists on disk", () => {
     const dir = mkdtempSync(join(tmpdir(), "podium-defaults-pi-"));
     const mounted = defaultSessionSources({ ...ABSENT, piSessionsDir: dir });
@@ -44,6 +61,18 @@ describe("defaultSessionSources", () => {
     expect(mounted.some((m) => m.harness === "pi")).toBe(false);
   });
 
+  test("mounts DeepSeek when its sessions dir exists on disk", () => {
+    const dir = mkdtempSync(join(tmpdir(), "podium-defaults-dsh-"));
+    const mounted = defaultSessionSources({ ...ABSENT, deepseekSessionsDir: dir });
+    expect(mounted.map((m) => m.harness)).toEqual(["claude-code", "cursor", "deepseek"]);
+    expect(mounted.find((m) => m.harness === "deepseek")?.label).toBe("DeepSeek");
+  });
+
+  test("omits DeepSeek when its sessions dir is absent", () => {
+    const mounted = defaultSessionSources(ABSENT);
+    expect(mounted.some((m) => m.harness === "deepseek")).toBe(false);
+  });
+
   test("mounts omp when its sessions dir exists on disk", () => {
     const dir = mkdtempSync(join(tmpdir(), "podium-defaults-omp-"));
     const mounted = defaultSessionSources({ ...ABSENT, ompSessionsDir: dir });
@@ -54,5 +83,19 @@ describe("defaultSessionSources", () => {
   test("omits omp when its sessions dir is absent", () => {
     const mounted = defaultSessionSources(ABSENT);
     expect(mounted.some((m) => m.harness === "omp")).toBe(false);
+  });
+
+  test("mounts Herdr when its events file exists on disk", () => {
+    const dir = mkdtempSync(join(tmpdir(), "podium-defaults-herdr-"));
+    const eventsPath = join(dir, "events.jsonl");
+    writeFileSync(eventsPath, ""); // existence is all the factory checks
+    const mounted = defaultSessionSources({ ...ABSENT, herdrEventsPath: eventsPath });
+    expect(mounted.map((m) => m.harness)).toEqual(["claude-code", "cursor", "herdr"]);
+    expect(mounted.find((m) => m.harness === "herdr")?.label).toBe("Herdr");
+  });
+
+  test("omits Herdr when its events file is absent", () => {
+    const mounted = defaultSessionSources(ABSENT);
+    expect(mounted.some((m) => m.harness === "herdr")).toBe(false);
   });
 });

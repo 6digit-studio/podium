@@ -16,7 +16,10 @@ export type HarnessId =
   | "cursor"
   | "antigravity"
   | "pi"
-  | "omp";
+  | "omp"
+  | "devin"
+  | "deepseek"
+  | "herdr";
 
 /** Derived liveness/attention status for a session. */
 export type SessionStatus =

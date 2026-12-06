@@ -17,6 +17,9 @@ import { UnixSocketChromeContract } from "./contract/socket.ts";
 import { discoverSupacodeSocket } from "./contract/discover.ts";
 import {
   CompositeSessionSource,
+  DedupSessionSource,
+  defaultDeepseekSessionsDir,
+  defaultDevinDbPath,
   defaultOmpSessionsDir,
   defaultOpencodeDbPath,
   defaultPiSessionsDir,
@@ -24,7 +27,7 @@ import {
 } from "./source/index.ts";
 import { AuthoritativeStatusSource } from "./source/authoritative-status.ts";
 import type { TranscriptReader } from "./transcript/index.ts";
-import { FileTranscriptReader, OpencodeTranscriptReader, PiTranscriptReader } from "./transcript/index.ts";
+import { DeepseekTranscriptReader, DevinTranscriptReader, FileTranscriptReader, OpencodeTranscriptReader, PiTranscriptReader } from "./transcript/index.ts";
 import { mintToken, PodiumServer } from "./api/index.ts";
 
 const mounted = defaultSessionSources();
@@ -32,7 +35,9 @@ const sourceLabels = mounted.map((m) => m.label);
 // Wrap the disk projection so an authoritative Stop-hook transition can override the
 // derived status (see AuthoritativeStatusSource). The server's /transitions ingest
 // feeds `authStatus.record`.
-const authStatus = new AuthoritativeStatusSource(new CompositeSessionSource(mounted.map((m) => m.source)));
+const authStatus = new AuthoritativeStatusSource(
+  new DedupSessionSource(new CompositeSessionSource(mounted.map((m) => m.source))),
+);
 const source = authStatus;
 
 // Transcript readers: file-backed for the on-disk harnesses; DB-backed for
@@ -47,6 +52,12 @@ if (existsSync(opencodeDbPath)) {
     db: new Database(opencodeDbPath, { readonly: true }),
   });
 }
+const devinDbPath = defaultDevinDbPath();
+if (existsSync(devinDbPath)) {
+  transcriptReaders.devin = new DevinTranscriptReader({
+    db: new Database(devinDbPath, { readonly: true }),
+  });
+}
 // pi and omp share one on-disk format, so they share one reader class — each
 // gated on its own root existing (mirrors defaultSessionSources' mounts).
 if (existsSync(defaultPiSessionsDir())) {
@@ -54,6 +65,9 @@ if (existsSync(defaultPiSessionsDir())) {
 }
 if (existsSync(defaultOmpSessionsDir())) {
   transcriptReaders.omp = new PiTranscriptReader();
+}
+if (existsSync(defaultDeepseekSessionsDir())) {
+  transcriptReaders.deepseek = new DeepseekTranscriptReader();
 }
 await source.start();
 

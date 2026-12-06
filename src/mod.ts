@@ -22,6 +22,8 @@ export {
 } from "./source/participation.ts";
 export { JournalSessionSource, type JournalSessionSourceOptions } from "./source/journal.ts";
 export { CursorSessionSource, decodeCursorProjectCwd, type CursorSessionSourceOptions } from "./source/cursor.ts";
+export { DevinSessionSource, type DevinSessionSourceOptions } from "./source/devin.ts";
+export { DeepseekSessionSource, type DeepseekSessionSourceOptions } from "./source/deepseek.ts";
 export { OpencodeSessionSource, type OpencodeSessionSourceOptions } from "./source/opencode.ts";
 export { PiSessionSource, type PiSessionSourceOptions } from "./source/pi.ts";
 export { CompositeSessionSource } from "./source/composite.ts";
@@ -29,6 +31,7 @@ export { AuthoritativeStatusSource } from "./source/authoritative-status.ts";
 export {
   defaultSessionSources,
   defaultOpencodeDbPath,
+  defaultDevinDbPath,
   defaultPiSessionsDir,
   defaultOmpSessionsDir,
   type DefaultSourcesOptions,

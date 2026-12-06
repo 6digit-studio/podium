@@ -9,6 +9,9 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CursorSessionSource } from "./cursor.ts";
+import { DevinSessionSource } from "./devin.ts";
+import { DeepseekSessionSource } from "./deepseek.ts";
+import { HerdrSessionSource, defaultHerdrEventsPath } from "./herdr.ts";
 import { JournalSessionSource } from "./journal.ts";
 import { OpencodeSessionSource } from "./opencode.ts";
 import { PiSessionSource } from "./pi.ts";
@@ -19,10 +22,16 @@ export interface DefaultSourcesOptions {
   backfillHours?: number;
   /** Override the OpenCode SQLite path. Default ~/.local/share/opencode/opencode.db. */
   opencodeDbPath?: string;
+  /** Override the Devin CLI SQLite path. Default ~/.local/share/devin/cli/sessions.db. */
+  devinDbPath?: string;
   /** Override pi's sessions dir. Default ~/.pi/agent/sessions. */
   piSessionsDir?: string;
   /** Override omp's sessions dir. Default ~/.omp/agent/sessions. */
   ompSessionsDir?: string;
+  /** Override DeepSeek Harness's sessions dir. Default ~/.dsh/sessions. */
+  deepseekSessionsDir?: string;
+  /** Override the herdr event tap path. Default ~/.local/state/herdr-core/events.jsonl. */
+  herdrEventsPath?: string;
 }
 
 /** A mounted source plus the harness it serves — lets callers label banners and
@@ -37,6 +46,10 @@ export function defaultOpencodeDbPath(): string {
   return join(homedir(), ".local", "share", "opencode", "opencode.db");
 }
 
+export function defaultDevinDbPath(): string {
+  return join(homedir(), ".local", "share", "devin", "cli", "sessions.db");
+}
+
 export function defaultPiSessionsDir(): string {
   return join(homedir(), ".pi", "agent", "sessions");
 }
@@ -45,6 +58,10 @@ export function defaultPiSessionsDir(): string {
 // same PiSessionSource below, only re-rooted and re-tagged.
 export function defaultOmpSessionsDir(): string {
   return join(homedir(), ".omp", "agent", "sessions");
+}
+
+export function defaultDeepseekSessionsDir(): string {
+  return join(homedir(), ".dsh", "sessions");
 }
 
 /**
@@ -80,6 +97,15 @@ export function defaultSessionSources(options: DefaultSourcesOptions = {}): Moun
     });
   }
 
+  const devinDbPath = options.devinDbPath ?? defaultDevinDbPath();
+  if (existsSync(devinDbPath)) {
+    mounted.push({
+      harness: "devin",
+      label: "Devin",
+      source: new DevinSessionSource({ dbPath: devinDbPath, backfillHours }),
+    });
+  }
+
   const piSessionsDir = options.piSessionsDir ?? defaultPiSessionsDir();
   if (existsSync(piSessionsDir)) {
     mounted.push({
@@ -95,6 +121,24 @@ export function defaultSessionSources(options: DefaultSourcesOptions = {}): Moun
       harness: "omp",
       label: "OMP",
       source: new PiSessionSource({ sessionsDir: ompSessionsDir, harness: "omp", backfillHours }),
+    });
+  }
+
+  const deepseekSessionsDir = options.deepseekSessionsDir ?? defaultDeepseekSessionsDir();
+  if (existsSync(deepseekSessionsDir)) {
+    mounted.push({
+      harness: "deepseek",
+      label: "DeepSeek",
+      source: new DeepseekSessionSource({ sessionsDir: deepseekSessionsDir, backfillHours }),
+    });
+  }
+
+  const herdrEventsPath = options.herdrEventsPath ?? defaultHerdrEventsPath();
+  if (existsSync(herdrEventsPath)) {
+    mounted.push({
+      harness: "herdr",
+      label: "Herdr",
+      source: new HerdrSessionSource({ eventsPath: herdrEventsPath }),
     });
   }
 

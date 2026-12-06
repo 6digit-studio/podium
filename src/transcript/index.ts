@@ -17,5 +17,7 @@ export {
   subAgentsDir,
 } from "./conversations.ts";
 export { FileTranscriptReader } from "./file-reader.ts";
+export { DevinTranscriptReader, type DevinTranscriptReaderOptions } from "./devin-reader.ts";
+export { DeepseekTranscriptReader } from "./deepseek-reader.ts";
 export { OpencodeTranscriptReader, type OpencodeTranscriptReaderOptions } from "./opencode-reader.ts";
 export { PiTranscriptReader } from "./pi-reader.ts";
