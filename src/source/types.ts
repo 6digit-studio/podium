@@ -59,6 +59,14 @@ export interface SessionRecord {
    * as other `harness` values on the same zmx-keyed record.
    */
   zmxSession?: string;
+  /**
+   * Alternative identifiers for the same logical session, populated when a
+   * dedup/correlation pass merges two projections of one session — e.g. a
+   * herdr terminal address (tNNN) grafted onto the surviving agent-db record.
+   * Consumers that address sessions by terminal id (hc send tNNN) resolve
+   * through this list; sessionId stays the canonical node identity.
+   */
+  aliases?: string[];
   /** Node identity: the sessionId for a root, the agentId for a sub-agent. */
   sessionId: string;
   /** This record's own agentId if it is a sub-agent transcript; null for a root. */

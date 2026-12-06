@@ -66,6 +66,7 @@ function toRecord(t: HerdrTerminal, now: number): SessionRecord {
   return {
     harness: toHarness(app),
     sessionId: t.address,
+    aliases: [t.address],
     agentId: app,
     parentSessionId: t.parent,
     cwd: t.cwd ?? "",

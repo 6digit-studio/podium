@@ -50,6 +50,10 @@ export class DedupSessionSource implements SessionSource {
     if (terminals.length === 0) return records;
     const others = records.filter((r) => !isAgentTerminal(r));
     const drop = new Set<string>();
+    // sessionId → merged record: the agent-db survivor keeps its rich fields
+    // (transcriptPath, prompts, tools) and grafts the terminal's address into
+    // aliases + the freshest lastActivity, so comms can still address tNNN.
+    const merged = new Map<string, SessionRecord>();
     for (const t of terminals) {
       const candidates = others.filter(
         (d) =>
@@ -58,8 +62,18 @@ export class DedupSessionSource implements SessionSource {
           d.cwd === t.cwd &&
           Math.abs(d.lastActivity - t.lastActivity) <= DEDUP_WINDOW_MS,
       );
-      if (candidates.length === 1) drop.add(t.sessionId);
+      if (candidates.length !== 1) continue;
+      const d = candidates[0];
+      drop.add(t.sessionId);
+      merged.set(d.sessionId, {
+        ...d,
+        lastActivity: Math.max(d.lastActivity, t.lastActivity),
+        aliases: [...new Set([...(d.aliases ?? []), t.sessionId, ...(t.aliases ?? [])])],
+      });
     }
-    return records.filter((r) => !drop.has(r.sessionId));
+    if (drop.size === 0) return records;
+    return records
+      .filter((r) => !drop.has(r.sessionId))
+      .map((r) => merged.get(r.sessionId) ?? r);
   }
 }
