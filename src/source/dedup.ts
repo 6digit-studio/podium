@@ -22,6 +22,27 @@ const CREATEDAT_WINDOW_MS = 2 * 60 * 60_000;
 // same-harness+cwd candidate within the window of EITHER signal is a match.
 const HERDR_ADDRESS = /^t[0-9a-z]{1,4}$/i;
 
+// Title correlation (2026-12-09 fleet-burst fix): workers minted together in
+// one cwd all land inside CREATEDAT_WINDOW_MS with near-identical createdAt
+// gaps, so the decisive-closest tiebreak cannot choose — every pane stayed
+// unmerged and the wall double-rendered the whole fleet. The pane's title is
+// "<harness>: <slug title prefix>" — strip the harness prefix, then require
+// equality or a prefix relation either way (both sides truncate differently).
+// Exactly one title-match among the candidates wins; anything else falls
+// through to the createdAt tiebreak, then to keep-both.
+const MIN_TITLE_MATCH = 10;
+function normTitle(title: string | null | undefined, harness: string): string {
+  return (title ?? "")
+    .replace(new RegExp(`^${harness}:\\s*`, "i"), "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+function titlesCorrelate(a: string, b: string): boolean {
+  if (a.length < MIN_TITLE_MATCH || b.length < MIN_TITLE_MATCH) return false;
+  return a === b || a.startsWith(b) || b.startsWith(a);
+}
+
 function isAgentTerminal(s: SessionRecord): boolean {
   return HERDR_ADDRESS.test(s.sessionId) && s.harness !== "herdr";
 }
@@ -80,7 +101,16 @@ export class DedupSessionSource implements SessionSource {
       let d: SessionRecord | undefined;
       if (candidates.length === 1) {
         d = candidates[0];
-      } else if (t.createdAt != null) {
+      } else {
+        // Title first: in a same-cwd mint burst it is the only signal that
+        // separates the true survivor from its siblings.
+        const paneTitle = normTitle(t.title, t.harness);
+        const titled = candidates.filter((c) =>
+          titlesCorrelate(paneTitle, normTitle(c.title, c.harness)),
+        );
+        if (titled.length === 1) {
+          d = titled[0];
+        } else if (t.createdAt != null && titled.length === 0) {
         // Spawn-time tiebreak: among same-cwd/window candidates, the session
         // created closest to the terminal's own created_ms is the match —
         // only when decisively closest (<= half the runner-up gap) so a
@@ -89,11 +119,14 @@ export class DedupSessionSource implements SessionSource {
           .filter((c) => c.createdAt != null)
           .map((c) => ({ c, gap: Math.abs(c.createdAt! - t.createdAt!) }))
           .sort((a, b) => a.gap - b.gap);
+        const top = ranked[0];
+        const runnerUp = ranked[1];
         if (
-          ranked.length > 0 &&
-          (ranked.length === 1 || ranked[0].gap <= ranked[1].gap / 2)
+          top != null &&
+          (runnerUp == null || top.gap <= runnerUp.gap / 2)
         ) {
-          d = ranked[0].c;
+          d = top.c;
+        }
         }
       }
       if (!d) continue;
@@ -101,6 +134,9 @@ export class DedupSessionSource implements SessionSource {
       merged.set(d.sessionId, {
         ...d,
         lastActivity: Math.max(d.lastActivity, t.lastActivity),
+        // The pane's parent linkage (fleet tree: worker pane → seat pane)
+        // survives the merge when the agent-db record doesn't carry its own.
+        parentSessionId: d.parentSessionId ?? t.parentSessionId,
         aliases: [...new Set([...(d.aliases ?? []), t.sessionId, ...(t.aliases ?? [])])],
       });
     }
