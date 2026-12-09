@@ -223,6 +223,34 @@ export class HerdrSessionSource implements SessionSource {
           cur.labels = { ...(cur.labels ?? {}), ...(d.labels as Record<string, string>) };
         }
         break;
+      case "created":
+        // Full terminal object at birth — the ONLY event carrying cwd,
+        // created_ms, name, parent, argv. Deltas never repeat them, and
+        // snapshots are rare (~2 per file lifetime), so without this every
+        // terminal Podium learns about post-backfill stays permanently
+        // thin: empty cwd, no createdAt, label-derived title.
+        Object.assign(cur, d);
+        break;
+      case "foreground":
+        cur.foreground = {
+          name: typeof d.name === "string" ? d.name : undefined,
+          pid: typeof d.pid === "number" ? d.pid : undefined,
+        };
+        // The foreground process's cwd is the pane's project when the
+        // terminal itself never reported one (delta-only births).
+        if (!cur.cwd && typeof d.cwd === "string") cur.cwd = d.cwd;
+        break;
+      case "title":
+        if (typeof d.title === "string") cur.name = d.title;
+        break;
+      case "finished":
+        cur.finished_ms =
+          typeof d.finished_ms === "number" ? d.finished_ms : this.now();
+        cur.state = typeof d.reason === "string" ? d.reason : "exited";
+        break;
+      case "removed":
+        this.terminals.delete(addr);
+        return true;
       default:
         return false;
     }
